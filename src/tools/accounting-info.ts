@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { YukiClient } from '../yuki-client.js';
+import { outstandingItems, rowsOf } from './rows.js';
 
 /**
  * Register tools for the Yuki AccountingInfo service.
@@ -39,7 +40,8 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
     {
       description:
         'Retrieve the complete GL account scheme (rekeningschema) for an administration. ' +
-        'Returns every account code with its type, subtype, description, and active/inactive status. ' +
+        'Returns count and accounts: one entry per account with code, type, subtype, isEnabled, descripton ' +
+        "(Yuki's spelling), isVATApplicable, deductableVATPercentage and professionalPercentage. " +
         'Use this to validate GL codes before booking or to build account pickers. ' +
         'For current balances use get_gl_accounts instead.',
       inputSchema: {
@@ -62,7 +64,8 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
           params: { sessionID, administrationID: adminId },
         });
 
-        const accounts = normalizeList(result, ['GLAccounts', 'Accounts'], ['GLAccount', 'Account', 'Row']);
+        // AccountingInfo puts the rows directly in the result. The row is <GlAccount>, with a lower-case l.
+        const accounts = rowsOf(result, 'GlAccount');
 
         return {
           content: [
@@ -100,9 +103,9 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
     {
       description:
         'Retrieve the fiscal period table (periodeoverzicht) for a given fiscal year. ' +
-        'Returns period numbers, names, and start/end dates. ' +
-        'Use this to translate a transaction date into a period name for reports ' +
-        '(e.g. "tot welke periode zijn afschrijvingen verwerkt").',
+        'Returns count and periods. Yuki answers with one record for the year: name (the administration), ' +
+        'period (the first day), wholePeriod (the first and the last day) and ISO8601Period. ' +
+        'No record for the year gives count 0 and an empty list.',
       inputSchema: {
         yearId: z
           .number()
@@ -127,7 +130,9 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
           params: { sessionID, administrationID: adminId, yearID: yearId },
         });
 
-        const periods = normalizeList(result, ['Periods', 'AdministrationPeriods'], ['Period', 'AdministrationPeriod', 'Row']);
+        // Not a list in Yuki's schema: the result is one AdministrationPeriod record, or empty
+        const record = result !== null && typeof result === 'object' ? (result as Record<string, unknown>) : undefined;
+        const periods = record && Object.keys(record).some((key) => !key.startsWith('@_')) ? [record] : [];
 
         return {
           content: [
@@ -170,6 +175,7 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
         'Returns richer fields than get_transactions: document type, archive folder, ' +
         'fiscal period ID, project code, and mutation user. ' +
         'Leave glAccountCode empty to fetch all accounts. ' +
+        'Returns count and transactions; nothing in the period gives count 0 and an empty list. ' +
         'Use this to find the last period in which a depreciation or salary booking was made.',
       inputSchema: {
         startDate: z.string().describe('Start date in YYYY-MM-DD format (inclusive)'),
@@ -209,11 +215,7 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
           },
         });
 
-        const transactions = normalizeList(
-          result,
-          ['TransactionInfos', 'Transactions'],
-          ['TransactionInfo', 'Transaction', 'Row'],
-        );
+        const transactions = rowsOf(result, 'TransactionInfo');
 
         return {
           content: [
@@ -338,7 +340,8 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
       description:
         'Retrieve bank payments that still need a matching purchase invoice — ' +
         'equivalent to "Postbus → Ontbrekende facturen" in the Yuki web interface. ' +
-        'Returns creditor name, open amount, date, and bank description for each unmatched payment. ' +
+        'Returns count and missingInvoices: creditor name, creditor ID, open amount, date, and bank description ' +
+        'for each unmatched payment. ' +
         'Use upload_document or process_purchase_invoice to resolve items in this list.',
       inputSchema: {
         types: z
@@ -373,11 +376,7 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
           },
         });
 
-        const items = normalizeList(
-          result,
-          ['OutstandingCreditorItems', 'Items', 'CreditorItems'],
-          ['Item', 'CreditorItem', 'Row'],
-        ) as Array<Record<string, unknown>>;
+        const items = outstandingItems(result, 'OutstandingCreditorItems') as Array<Record<string, unknown>>;
 
         // Keep the bank-side items; invoice-side items ("Aankoopfactuur",
         // "Aankoop creditnota", …) are open purchase invoices, not missing ones.
@@ -451,7 +450,8 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
     {
       description:
         'Retrieve opening balances (beginbalansen) per GL account for a fiscal year. ' +
-        'Returns accountID, accountDescription, and startBalance for each GL account. ' +
+        'Returns count and balances: accountID (the GL account code), accountDescription, and startBalance ' +
+        'for each GL account. ' +
         'Use this for year-over-year balance verification.',
       inputSchema: {
         yearId: z
@@ -478,20 +478,18 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
 
         const result = await client.callSoap({
           service: 'AccountingInfo.asmx',
-          method: 'GetStartBalanceByGLAccount',
+          // Yuki spells this method with a lower-case l (AccountingInfo.wsdl)
+          method: 'GetStartBalanceByGlAccount',
           params: {
             sessionID,
             administrationID: adminId,
-            yearID: yearId,
+            // The WSDL calls the year `bookyear`; under another name Yuki ignores it
+            bookyear: yearId,
             financialMode: financialMode ?? '1',
           },
         });
 
-        const balances = normalizeList(
-          result,
-          ['StartBalances', 'AccountStartBalances'],
-          ['StartBalance', 'AccountStartBalance', 'Row'],
-        );
+        const balances = rowsOf(result, 'AccountStartBalance');
 
         return {
           content: [
@@ -513,32 +511,6 @@ export function registerAccountingInfoTools(server: McpServer, client: YukiClien
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
-
-/** Generic list normaliser: tries wrapper tags then item tags, falls back to raw. */
-function normalizeList(result: unknown, wrappers: string[], itemTags: string[]): unknown[] {
-  if (!result) return [];
-  if (Array.isArray(result)) return result;
-
-  const rec = result as Record<string, unknown>;
-
-  for (const wrapper of wrappers) {
-    const c = rec[wrapper];
-    if (!c) continue;
-    if (Array.isArray(c)) return c;
-    const inner = c as Record<string, unknown>;
-    for (const tag of itemTags) {
-      if (Array.isArray(inner[tag])) return inner[tag] as unknown[];
-      if (inner[tag]) return [inner[tag]];
-    }
-  }
-
-  for (const tag of itemTags) {
-    if (Array.isArray(rec[tag])) return rec[tag] as unknown[];
-    if (rec[tag]) return [rec[tag]];
-  }
-
-  return [result];
-}
 
 // ── get_missing_invoices helpers ──────────────────────────────────────────────
 

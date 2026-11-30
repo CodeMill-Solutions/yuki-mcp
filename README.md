@@ -175,13 +175,14 @@ If you manage **multiple Yuki administrations** (each with its own API key), you
 
 ### Keys file format
 
-Each value is either the API key itself, or an object with the key plus an optional region override:
+Each value is either the API key itself, or an object with the key plus optional overrides:
 
 ```json
 {
   "a1b2c3d4-0000-0000-0000-000000000001": "api-key-for-admin-1",
   "a1b2c3d4-0000-0000-0000-000000000002": { "apiKey": "api-key-for-admin-2", "region": "be" },
-  "a1b2c3d4-0000-0000-0000-000000000003": { "apiKey": "api-key-for-admin-3", "baseUrl": "https://api.yukiworks.be/ws/" }
+  "a1b2c3d4-0000-0000-0000-000000000003": { "apiKey": "api-key-for-admin-3", "baseUrl": "https://api.yukiworks.be/ws/" },
+  "a1b2c3d4-0000-0000-0000-000000000004": { "apiKey": "api-key-for-admin-4", "clientId": "client-id", "clientSecret": "client-secret" }
 }
 ```
 
@@ -190,8 +191,10 @@ Each value is either the API key itself, or an object with the key plus an optio
 | `apiKey` | yes | The administration's API key |
 | `region` | no | `nl` or `be` — the API host for this administration. Defaults to the server-wide `YUKI_REGION` |
 | `baseUrl` | no | Full API URL for this administration; takes precedence over `region` |
+| `clientId` | no | Client-ID for the Purchase web service, for this administration. Takes precedence over `YUKI_CLIENT_ID`. See [Client-ID and Secret for purchase invoices](#client-id-and-secret-for-purchase-invoices) |
+| `clientSecret` | no | The Secret that belongs to `clientId`. Set both or neither |
 
-Plain string entries keep using the server-wide region, so existing files work unchanged. An unknown `region` is reported as an error (at startup or from `reload_keys`) rather than silently falling back to the default host. Each session is bound to the host that issued it, so tools need no extra parameters; `reload_keys` treats a changed region like a changed key and re-authenticates.
+Plain string entries keep using the server-wide region, so existing files work unchanged. An unknown `region` is reported as an error (at startup or from `reload_keys`) rather than silently falling back to the default host. A `clientId` without `clientSecret`, or the other way round, is reported as a warning instead, at startup and by `reload_keys`: that entry gets no client of its own, so the server-wide pair from `YUKI_CLIENT_ID` and `YUKI_CLIENT_SECRET` applies to it when that is set, and the rest of the file loads as usual. Each session is bound to the host that issued it, so tools need no extra parameters; `reload_keys` treats a changed region or client like a changed key and re-authenticates.
 
 ### Path resolution (first match wins)
 
@@ -211,13 +214,15 @@ When a keys file is present, `YUKI_API_KEY` becomes optional — the file keys a
 
 `list_documents`, `search_documents` and `download_document` read the administration their API key belongs to. With a keys file they therefore need an `administrationId` (or `YUKI_DOMAIN_ID`), and their result names the administration it came from.
 
+`upsert_contact` saves a contact in the domain its API key belongs to, and Yuki cannot check that against an administration. So it is stricter than the read tools: an `administrationId` without an entry in the keys file is refused, instead of being served with the server-wide `YUKI_API_KEY`. Only the default administration (`YUKI_DOMAIN_ID`) may use the server-wide key.
+
 If neither `YUKI_API_KEY` nor a keys file is found at startup, the server logs a warning but continues running — tools will return an error when called.
 
 ### Reloading keys at runtime
 
 When a new key is generated externally — for example by a sibling MCP server that drives the Yuki Integraties UI to create a fresh API key for a new administration — the new entry only lands in `~/.yuki/api-keys.json`. By default the MCP server reads that file once at startup, so a freshly added key would require a server restart before it can be used for SOAP calls.
 
-The **`reload_keys`** tool (see [Available tools](#available-tools-31) below) avoids this: it re-reads the keys file from disk and replaces the in-memory map in place. Sessions for entries whose key or region **changed** or that were **removed** are evicted from the session cache automatically; sessions for unchanged entries stay warm so subsequent calls do not pay the re-authentication cost.
+The **`reload_keys`** tool (see [Available tools](#available-tools-31) below) avoids this: it re-reads the keys file from disk and replaces the in-memory map in place. Sessions for entries whose key, region or client **changed** or that were **removed** are evicted from the session cache automatically; sessions for unchanged entries stay warm so subsequent calls do not pay the re-authentication cost.
 
 Typical flow for a sibling tool that has just minted a new key:
 
@@ -231,6 +236,30 @@ Typical flow for a sibling tool that has just minted a new key:
 
 ---
 
+## Client-ID and Secret for purchase invoices
+
+Yuki's Purchase web service asks for more than the API key. It needs an **API client** as well: a Client-ID and a Secret that Yuki issues on request (see Yuki's [Purchase web service](https://support.yuki.nl/en/support/solutions/articles/80001054653) article). Only `process_purchase_invoice` uses that web service. Every other tool works with the API key alone, and a server without these settings behaves exactly as before.
+
+The same article sets a condition on the domain: before purchase invoices are submitted, a user with the Management role has to select the Minimal, Small, Medium, Large or Unlimited bundle in the Store of the domain. Linking a purchase invoice to a project takes the Medium, Large or Unlimited bundle.
+
+| Variable | Purpose |
+| --- | --- |
+| `YUKI_CLIENT_ID` | Client-ID of the API client |
+| `YUKI_CLIENT_SECRET` | The Secret that belongs to it |
+
+```env
+YUKI_CLIENT_ID=your-client-id
+YUKI_CLIENT_SECRET=your-client-secret
+```
+
+Set both or neither: one without the other is reported at startup and not used. With a [keys file](#keys-file-format), an entry can carry its own pair as `clientId` and `clientSecret`; that pair takes precedence over the environment for that administration. Half a pair in an entry is reported as a warning, and that administration then uses the pair from the environment, or no client when there is none.
+
+With a client configured, `process_purchase_invoice` opens its session with `AuthenticateClient(clientID, clientSecret, accessKey)` instead of `Authenticate(accessKey)`. Without one it tries the ordinary session, and adds a `hint` to its result when Yuki refuses the request or answers without a verdict.
+
+Like the API keys, the Client-ID and Secret are server configuration. No tool takes them as an argument and no tool returns them, so an MCP client can neither supply nor read them.
+
+---
+
 ## Available tools (31)
 
 ### Administrations
@@ -239,14 +268,14 @@ Typical flow for a sibling tool that has just minted a new key:
 |------|-------------|
 | `get_administrations` | List all administrations (companies) for this API key. **Run this first** to find the correct `administrationId`. With a keys file, pass `administrationId` to list what the key of that administration can see. |
 | `get_administration_id` | Look up an administration's GUID by its exact name. Useful when you know the name but not the GUID. Takes the same optional `administrationId` to choose the API key. |
-| `reload_keys` | Re-read the `administrationId → apiKey` JSON file (including per-administration `region` overrides) from its configured location without restarting the server. Takes no arguments. Returns a diff of added/updated/removed IDs and invalidates affected sessions. Use after an external `create_api_key` flow. |
+| `reload_keys` | Re-read the `administrationId → apiKey` JSON file (including per-administration `region` and client overrides) from its configured location without restarting the server. Takes no arguments. Returns a diff of added/updated/removed IDs, with warnings for entries that were loaded in part, and invalidates affected sessions. Use after an external `create_api_key` flow. |
 
 ### Relations
 
 | Tool | Key parameters | Description |
 |------|----------------|-------------|
 | `search_relations` | `searchValue`, `searchOption?`, `active?`, `pageNumber?`, `administrationId?` | Search customers and suppliers by name, code, VAT number, email, etc. Returns up to 100 results per page. |
-| `upsert_contact` | `fullName`, `contactCode?`, `contactType?`, … | Create or update a contact. When `contactCode` matches an existing record it is updated; otherwise a new contact is created. **Not working yet** — see [Known limitations](#known-limitations). |
+| `upsert_contact` | `contactType`, `fullName`, `contactId?`, `contactCode?`, address, phone, e-mail, … | Create or update a contact (`Person` or `Company`). Yuki updates the contact with `contactId`, else the one with `contactCode`, else the one of the same type and name; when nothing matches it creates one. On an update, fields left out keep their value. Returns the `contactId`. |
 
 ### Sales invoices
 
@@ -261,21 +290,21 @@ Typical flow for a sibling tool that has just minted a new key:
 |------|----------------|-------------|
 | `get_missing_invoices` | `types?` | Retrieve bank payments that still need a matching purchase invoice — equivalent to "Postbus → Ontbrekende facturen" in the Yuki web interface. Works for Dutch and Belgian administrations; the response includes `typesSeen`, and an unexpected `<Type>` label can be passed via `types`. |
 | `get_purchase_invoices` | `dateOutstanding?`, `sortOrder?`, `includeBankTransactions?` | Retrieve outstanding (unpaid) purchase invoices. |
-| `process_purchase_invoice` | `date`, `invoiceAmount`, `invoiceVatAmount`, `contact`, `lines` | Book an incoming purchase invoice. Accepts an optional PDF as base64. **Not working yet** — see [Known limitations](#known-limitations). |
+| `process_purchase_invoice` | `reference`, `date`, `invoiceAmount`, `invoiceVatAmount`, `contact`, `lines`, `documentFileName`, `documentBase64` | Book an incoming purchase invoice together with its original document, which Yuki requires. Needs a [Client-ID and Secret](#client-id-and-secret-for-purchase-invoices). Returns a `status` of `succeeded`, `failed`, `skipped` or `unknown`. **Not verified against Yuki yet** — see [Known limitations](#known-limitations). |
 
 ### Transactions & bank
 
 | Tool | Key parameters | Description |
 |------|----------------|-------------|
 | `get_transactions` | `glAccountCode`, `startDate`, `endDate` | Retrieve journal entries for a GL account (e.g. a bank account) in a date range. Use `get_gl_accounts` to find the right code. |
-| `get_transaction_details` | `reference` | Check if an outstanding item still exists and retrieve its current status. |
+| `get_transaction_details` | `reference` | Check if an outstanding item with this reference still exists and retrieve its open amount. |
 | `process_journal` | `subject`, `entries[]` | Post a general journal entry (memoriaal). All entry amounts must sum to exactly 0, and so must the entries of each date. Used for bank reconciliation, corrections, and custom bookings. |
 
 ### Accounting
 
 | Tool | Key parameters | Description |
 |------|----------------|-------------|
-| `get_gl_accounts` | `date?` | Retrieve all GL accounts with their balance at a given date (commercial view). Use this to find account codes before calling `get_transactions`. |
+| `get_gl_accounts` | `date?` | Retrieve the balance of GL accounts on a given date (commercial view). Use this to find account codes before calling `get_transactions`. Yuki sends the accounts that were booked on, not the whole chart: `get_gl_account_scheme` lists them all. |
 | `get_gl_accounts_fiscal` | `date?` | Same as `get_gl_accounts` but including fiscal corrections. Use for balance sheets and P&L views that must match Yuki's fiscal reports. |
 | `get_net_revenue` | `startDate`, `endDate`, `fiscal?` | Retrieve net revenue (netto-omzet) for a date range. Set `fiscal=true` to include fiscal corrections. |
 
@@ -286,7 +315,7 @@ Richer read-only views from the `AccountingInfo.asmx` service — not available 
 | Tool | Key parameters | Description |
 |------|----------------|-------------|
 | `get_gl_account_scheme` | — | Retrieve the complete GL account scheme (rekeningschema): all codes with type, subtype, description, and active/inactive status. Use to validate GL codes or build account pickers. |
-| `get_period_table` | `yearId` | Retrieve the fiscal period table for a year: period numbers, names, and date ranges. Use to translate transaction dates into human-readable period names for reports. |
+| `get_period_table` | `yearId` | Retrieve the period record of a fiscal year: the first and the last day of the year. |
 | `get_gl_transactions_detailed` | `startDate`, `endDate`, `glAccountCode?`, `financialMode?` | Detailed transaction listing with document type, archive folder, fiscal period ID, project code, and mutation user. More complete than `get_transactions`. Leave `glAccountCode` empty for all accounts. |
 | `get_transaction_document` | `transactionId` | Download the source PDF for a booked transaction as base64. Use the `id` or `hID` from `get_gl_transactions_detailed`. |
 | `get_start_balances` | `yearId`, `financialMode?` | Retrieve opening balances (beginbalansen) per GL account for a fiscal year. |
@@ -300,7 +329,7 @@ Richer read-only views from the `AccountingInfo.asmx` service — not available 
 | `get_document_folders` | — | List all archive folders available in the administration. |
 | `list_documents` | `folderId`, `administrationId?` | List documents in a specific archive folder. Returns document IDs, file names, dates, and amounts. |
 | `search_documents` | `searchText`, `administrationId?` | Full-text search across all archived documents (file names, amounts, OCR content). |
-| `get_document` | `documentId` | Retrieve metadata for a single archived document by its ID (name, folder, date, amount, status). |
+| `get_document` | `documentId` | Retrieve metadata for a single archived document by its ID (name, folder, tab, date, amount). |
 | `download_document` | `documentId`, `administrationId?` | Download an archived document as a base64-encoded string. |
 | `get_cost_categories` | — | List available GL cost categories for use as the `costCategory` parameter in upload tools. |
 
@@ -313,12 +342,63 @@ Richer read-only views from the `AccountingInfo.asmx` service — not available 
 
 ---
 
+## Lists in tool results
+
+A tool that returns a list returns `count` and the rows under one name. `count` is the number of rows in the list. One row is a list of one. No rows is `count: 0` and an empty list.
+
+| Tool | The rows |
+| --- | --- |
+| `get_administrations` | `administrations` |
+| `search_relations` | `relations` |
+| `get_sales_invoices`, `get_purchase_invoices` | `invoices` |
+| `get_transaction_details` | `items` |
+| `get_missing_invoices` | `missingInvoices`: the bank payments among the items Yuki sent. `totalItems` counts all items |
+| `get_transactions`, `get_gl_transactions_detailed` | `transactions` |
+| `get_gl_accounts`, `get_gl_accounts_fiscal`, `get_gl_account_scheme` | `accounts` |
+| `get_start_balances` | `balances` |
+| `get_period_table` | `periods`: Yuki answers with one record for the year |
+| `list_documents`, `search_documents`, `get_document` | `documents` |
+| `get_document_folders` | `folders` |
+| `get_cost_categories` | `costCategories` |
+| `get_workflow` | `documents` |
+| `get_outstanding_questions` | `questions` |
+
+A row holds the fields Yuki sent, under Yuki's own names. A field with one value is that value and not a list: the name of the contact on an outstanding item or a booking (`Contact`), the folder of a document (`Folder`), and the `ContactID` of an outstanding item, which Yuki sends twice with the same value.
+
+When Yuki's answer lacks the element a tool expects, the tool fails with "Unexpected answer from Yuki" and the names of the elements it found. It does not return the answer as one row.
+
+`get_workflow` and `get_outstanding_questions` are the exception. The demo administration that these forms were checked on has no workflow documents and no outstanding questions, so their rows were not seen in a real answer. Both tools take the one kind of element inside Yuki's answer as the rows. An answer of another form is passed on as `result`, with a `note` and without `count`.
+
+Up to version 1.8.0 six tools returned `count: 1` with Yuki's whole answer as the only row, and six others passed Yuki's answer on as `result`. The [changelog](CHANGELOG.md) lists where their rows were and where they are now.
+
+---
+
+## Values in tool results
+
+The read tools pass on what Yuki returns, under Yuki's own field names. Yuki sends every value as text. The server turns a value into a JSON number or boolean only where that loses nothing:
+
+- **Always a string:** a code (a GL account `"09000"`, a contact or project code, a postal code), a registration number (CoC, VAT), a reference, a name, a subject, a description, a phone number, an address line and a bank account. Pass such a value back to a tool exactly as it came.
+- **A number:** an amount, a balance, a percentage and a rate: `-6500.00` comes back as `-6500`. So does a whole number in any field that is not text: a count, a file size or one of Yuki's numeric IDs, such as the folder ID `7`.
+- **A boolean:** `true` and `false`. Yuki writes some flags as `True` and `False` (`IsCustomer`, `IsSupplier`, `ProcessedByYuki`); those are strings.
+- **Everything else stays the string Yuki sent:** a value with a leading zero, a plus sign, an exponent, a letter or more than 15 digits, and a number with a fraction in a field that is not an amount, a balance, a percentage or a rate.
+
+The server tells the fields apart by their name:
+
+- **Text:** the name ends in `Code`, `Number`, `Reference`, `Name`, `Subject` or `Account`, or contains `Description` (or `descripton`, as `get_gl_account_scheme` spells it), `Phone`, `Mobile` or `AddressLine`. Also text are `accountID`, `Contact`, `Project`, `Company`, `Folder`, `Tab`, `FolderTab`, `DocumentFolder`, `DocumentFolderTab`, `Tag`, `Tags`, `IBAN`, `BIC` and the base64 content of a document. The `@_ID` of a cost category is text too, because it is a GL account code; the numeric IDs of folders, tabs and document types are numbers.
+- **Amount, balance, percentage or rate:** the name contains `Amount`, `Balance`, `Percentage`, `Revenue` or `Budget`, or ends in `Rate`.
+
+Up to version 1.8.0 every value that looked like a number was returned as one, which cost the GL account `09000` its zero (see the [changelog](CHANGELOG.md)).
+
+---
+
 ## Known limitations
 
-- **`upsert_contact` does not work yet.** It sends a document that does not follow the format Yuki documents for `UpdateContact`: a different root element, namespace and field names. The invoice tools match or create their contact themselves, so they do not depend on it.
-- **`process_purchase_invoice` does not work yet.** Its XML does not pass Yuki's schema validation, which Yuki runs before it processes anything. The Purchase web service also needs a Client-ID and Secret next to the API key, which this server cannot send yet. Use `upload_document` to hand a purchase invoice to Yuki in the meantime.
+- **`process_purchase_invoice` has not been verified against Yuki.** Its document validates against Yuki's purchase invoice schema, and with a [Client-ID and Secret](#client-id-and-secret-for-purchase-invoices) configured the session is opened the way the Purchase web service asks. No invoice has been sent with it, because that takes a Client-ID and Secret, which Yuki issues on request. Untested in particular: whether Yuki accepts the invoice, and which `lineVatType` it expects for an ordinary purchase. Check the result in Yuki.
+- **`upsert_contact` has been run against Yuki for a company only.** Creating a company, updating it by `contactId` and passing a `contactId` that does not exist were tried on a demo administration. A person, and matching an existing contact on `contactCode` or on its name, follow Yuki's schema and documentation but were not run.
+- **Yuki's contact web service has no delete, and no bank account or website.** A contact created with `upsert_contact` can only be removed in Yuki itself, and its bank account can only be set with a purchase invoice or in Yuki.
+- **`search_relations` does not return everything Yuki stores for a contact.** It returns no mobile number for a company and no work address for a person, so those cannot be read back after `upsert_contact` has set them.
 
-Neither tool worked in earlier versions either: up to 1.7.1 Yuki rejected every write request (see the [changelog](CHANGELOG.md)). A fix for both is planned.
+Up to version 1.8.0 `upsert_contact` and `process_purchase_invoice` could not work: the documents they sent did not follow Yuki's schemas (see the [changelog](CHANGELOG.md)).
 
 ---
 
@@ -362,7 +442,8 @@ Available scenarios: `get-administrations`, `search-relations`, `outstanding-inv
 ```
 src/
 ├── index.ts                  # Entry point — loads env + keys file, registers tools, starts stdio transport
-├── yuki-client.ts            # SOAP client: per-key session cache, envelope builder, axios HTTP, fast-xml-parser
+├── yuki-client.ts            # SOAP client: per-key session cache, envelope builder, axios HTTP, fast-xml-parser,
+│                             # typing of the values Yuki returns
 └── tools/
     ├── administrations.ts    # get_administrations, get_administration_id
     ├── relations.ts          # search_relations, upsert_contact
@@ -377,6 +458,7 @@ src/
     │                         # get_document_folders, list_documents, search_documents,
     │                         # get_document, download_document, get_cost_categories
     ├── backoffice.ts         # get_workflow, get_outstanding_questions
+    ├── rows.ts               # shared helper: the rows of a list in Yuki's answer, for no, one and several rows
     └── session-scope.ts      # shared helper: opens a session with the API key of the right administration
 
 scripts/
@@ -394,13 +476,15 @@ Yuki uses a two-step authentication pattern:
 
 The Contact service is the exception to "pass the administration ID": it takes Yuki's domain ID, a different GUID. `search_relations` and `upsert_contact` read it from the session with `GetCurrentDomain`, once per session, unless the caller passes a `domainId`.
 
+The Purchase service is the exception to "the API key is enough". `process_purchase_invoice` asks `YukiClient.getClientSessionID(adminId?)` for a session opened with `AuthenticateClient(clientID, clientSecret, accessKey)`, and falls back to the ordinary session when no [Client-ID and Secret](#client-id-and-secret-for-purchase-invoices) are configured. Those sessions are cached per API key too, apart from the ordinary ones, so the other services never see them.
+
 > **Note:** Parameter casing differs across Yuki's services — `sessionId` (lowercase d) on `Sales.asmx` and `Purchase.asmx`; `sessionID` (uppercase D) on `Accounting.asmx`, `AccountingInfo.asmx`, `Contact.asmx`, and `Archive.asmx`. This is handled per-tool.
 
 ### XML documents
 
 Write tools (`process_sales_invoice`, `process_purchase_invoice`, `process_journal`, `upsert_contact`) pass structured data to Yuki as an XML string inside the `xmlDoc` SOAP parameter. The `XmlValue` wrapper ensures this XML is embedded raw (not entity-encoded) in the SOAP envelope. All user-supplied values are XML-escaped via `escapeXml()`.
 
-Two rules hold for every such document. It carries no XML declaration of its own, because Yuki answers HTTP 400 to a declaration inside the SOAP body. And its elements follow the order of Yuki's published schema (`http://www.yukiworks.nl/schemas/SalesInvoices.xsd`, `Journal.xsd`, …), because Yuki validates the document as a sequence before processing it.
+Two rules hold for every such document. It carries no XML declaration of its own, because Yuki answers HTTP 400 to a declaration inside the SOAP body. And its elements follow the order of Yuki's published schema (`http://www.yukiworks.nl/schemas/SalesInvoices.xsd`, `PurchaseInvoices.xsd`, `Journal.xsd`, `Contact.xsd`), because Yuki validates the document as a sequence before processing it.
 
 ---
 
@@ -424,7 +508,13 @@ Design agent workflows to fetch broad lists once and reference them from the age
 | `SOAP Fault: Invalid domain ID` | `domainId` was given an administration ID. Leave it out and the server uses the domain of the session, or pass the `DomainID` that `get_administrations` returns |
 | `SOAP Fault: Administration not found` | Wrong `administrationId` — run `get_administrations` to get the correct GUID |
 | `administrationId is required when a keys file is loaded` | `list_documents`, `search_documents` and `download_document` read the administration their API key belongs to — pass `administrationId` or set `YUKI_DOMAIN_ID` |
-| `process_sales_invoice` returns `status: "skipped"` or `"unknown"` | Yuki did not confirm the invoice. Check in Yuki whether it exists before sending it again: a retry can book it twice |
+| `process_sales_invoice` or `process_purchase_invoice` returns `status: "skipped"` or `"unknown"` | Yuki did not confirm the invoice. Check in Yuki whether it exists before sending it again: a retry can book it twice |
+| `process_purchase_invoice` fails with a `hint` about a Client-ID and Secret | Yuki refused the request or gave no verdict, and no API client is configured. The Purchase web service needs one next to the API key — see [Client-ID and Secret for purchase invoices](#client-id-and-secret-for-purchase-invoices) |
+| `SOAP Fault: Invalid client secret supplied` | Yuki does not know the combination of `YUKI_CLIENT_ID` and `YUKI_CLIENT_SECRET` (or `clientId` and `clientSecret` in the keys file) — compare both with what Yuki sent you |
+| `… sets YUKI_CLIENT_ID without YUKI_CLIENT_SECRET` | Only half of the API client is configured. Set both variables, or both keys-file fields, or neither |
+| `upsert_contact` returns `status: "unknown"` | Yuki did not answer, or its answer could not be read. Look the contact up with `search_relations` before sending it again: a second attempt can create a duplicate |
+| `Administration … has no entry in the keys file` from `upsert_contact` | A contact is saved in the domain of the API key that is used, so `upsert_contact` does not fall back to the server-wide key for an administration you name. Check the ID, or add the administration to the keys file and call `reload_keys` |
+| `SOAP Fault: TRMContacts are not found …` | The `contactId` passed to `upsert_contact` does not exist in the domain. Nothing was saved. Look the ID up with `search_relations` (it is the `@_ID` of a contact), or leave `contactId` out to match on code or name |
 | `Journal entries do not balance` | Amounts in `process_journal` don't sum to 0 — check debit/credit signs |
 | `HTTP 500 from api.yukiworks.nl` | Usually a wrong XML namespace or malformed `xmlDoc` — check the WSDL at `https://api.yukiworks.nl/ws/{Service}.asmx?wsdl` |
 | `File does not appear to be a PDF` | The file at `filePath` does not start with the `%PDF` magic bytes — check you're pointing at a valid PDF |

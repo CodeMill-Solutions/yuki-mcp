@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { YukiClient, XmlValue, escapeXml } from '../yuki-client.js';
+import { outstandingItems } from './rows.js';
 
 /**
  * Register tools for retrieving outstanding invoices from Yuki.
@@ -36,7 +37,9 @@ export function registerInvoiceTools(server: McpServer, client: YukiClient): voi
     {
       description:
         'Retrieve outstanding (unpaid) sales invoices from Yuki. ' +
-        'Returns debtor name, reference, due date, open amount, and currency for each item. ' +
+        'Returns count and invoices: one entry per outstanding item with @_ID, Date, Description, Contact (the ' +
+        'name of the debtor), ContactID, OpenAmount, OriginalAmount, Type, Reference, DueDate, DocumentID and ' +
+        "the contact's code, address and e-mail fields. Nothing outstanding gives count 0 and an empty list. " +
         'Optionally filter by due date cutoff using dateOutstanding.',
       inputSchema: {
         dateOutstanding: z
@@ -81,7 +84,9 @@ export function registerInvoiceTools(server: McpServer, client: YukiClient): voi
             params: {
               sessionID,
               administrationID: adminId,
-              DateOutstanding: dateOutstanding,
+              // Names and order as in the WSDL; Yuki ignores a parameter under another name
+              includeBankTransactions: includeBankTransactions ?? false,
+              dateOutstanding,
             },
           });
         } else {
@@ -97,7 +102,8 @@ export function registerInvoiceTools(server: McpServer, client: YukiClient): voi
           });
         }
 
-        const invoices = normalizeItems(result);
+        // With and without a date the answer is <OutstandingDebtorItems><Item>
+        const invoices = outstandingItems(result, 'OutstandingDebtorItems');
 
         return {
           content: [
@@ -150,7 +156,9 @@ export function registerInvoiceTools(server: McpServer, client: YukiClient): voi
     {
       description:
         'Retrieve outstanding (unpaid) purchase invoices from Yuki. ' +
-        'Returns creditor name, reference, due date, open amount, and currency for each item. ' +
+        'Returns count and invoices: one entry per outstanding item with @_ID, Date, Description, Contact (the ' +
+        'name of the creditor), ContactID, OpenAmount, OriginalAmount, Type, Reference, DueDate, DocumentID and ' +
+        "the contact's code, address and e-mail fields. Nothing outstanding gives count 0 and an empty list. " +
         'Optionally filter by due date cutoff using dateOutstanding.',
       inputSchema: {
         dateOutstanding: z
@@ -194,7 +202,9 @@ export function registerInvoiceTools(server: McpServer, client: YukiClient): voi
             params: {
               sessionID,
               administrationID: adminId,
-              DateOutstanding: dateOutstanding,
+              // Names and order as in the WSDL; Yuki ignores a parameter under another name
+              includeBankTransactions: includeBankTransactions ?? false,
+              dateOutstanding,
             },
           });
         } else {
@@ -210,7 +220,8 @@ export function registerInvoiceTools(server: McpServer, client: YukiClient): voi
           });
         }
 
-        const invoices = normalizeItems(result);
+        // With and without a date the answer is <OutstandingCreditorItems><Item>
+        const invoices = outstandingItems(result, 'OutstandingCreditorItems');
 
         return {
           content: [
@@ -315,21 +326,22 @@ function resolveSalesVat(
   return { code: Number(type), percentage: vatPercentage };
 }
 
-/** What Yuki did with a submitted sales invoice, according to its own counters. */
-type SalesInvoiceOutcome = {
+/** What Yuki did with a submitted invoice, according to its own counters. */
+type InvoiceOutcome = {
   status: 'succeeded' | 'failed' | 'skipped' | 'unknown';
   message?: string;
 };
 
 /**
- * Read Yuki's verdict from a ProcessSalesInvoices response. Yuki answers HTTP 200 whatever happened
- * to the invoice, so the counters in <SalesInvoicesImportResponse> decide — not the transport.
+ * Read Yuki's verdict from a ProcessSalesInvoices or ProcessPurchaseInvoices response. Yuki answers
+ * HTTP 200 whatever happened to the invoice, so the counters in <SalesInvoicesImportResponse> or
+ * <PurchaseInvoicesImportResponse> decide — not the transport. Both carry the same three counters.
  *
  * A skipped invoice and a response without counters are reported as such instead of as a plain
  * failure: in both cases the caller must look in Yuki before sending the invoice again, or it may
  * end up twice in the books.
  */
-function readSalesInvoiceOutcome(result: unknown): SalesInvoiceOutcome {
+function readInvoiceOutcome(result: unknown): InvoiceOutcome {
   const succeeded = readCounter(result, 'TotalSucceeded');
   const failed = readCounter(result, 'TotalFailed');
   const skipped = readCounter(result, 'TotalSkipped') ?? 0;
@@ -383,6 +395,57 @@ function findProperty(root: unknown, name: string): unknown {
   }
   return undefined;
 }
+
+/**
+ * The supplier on a purchase invoice: the shared contact block, with the limits and the meaning
+ * that PurchaseInvoices.xsd gives to the bank account, the BIC and the phone number.
+ *
+ * The country has no default here. For a supplier that Yuki finds by its contact code, Yuki
+ * overwrites the address with what the document holds, so a default would turn a foreign supplier
+ * Dutch without anyone asking for it.
+ */
+const PurchaseContactSchema = ContactSchema.extend({
+  countryCode: z
+    .string()
+    .optional()
+    .describe(
+      "ISO 3166-1 alpha-2 country code of the supplier, e.g. 'NL'. Yuki's schema calls it mandatory, so give " +
+        'it for a supplier Yuki has to create. Left out, it is not sent and an existing supplier keeps its country.',
+    ),
+  bankAccount: z
+    .string()
+    .max(40)
+    .optional()
+    .describe(
+      "Supplier's bank account number (IBAN). Yuki's documentation requires it when paymentMethod is " +
+        'ElectronicTransfer. Yuki stores it with the supplier and uses it to pay this invoice.',
+    ),
+  bic: z.string().max(40).optional().describe('BIC / SWIFT code of that bank account'),
+  phone: z.string().max(40).optional().describe("Supplier's phone number"),
+});
+
+/** The payment methods of PurchaseInvoices.xsd. They differ from those of a sales invoice. */
+const PURCHASE_PAYMENT_METHODS = [
+  'ElectronicTransfer',
+  'DirectCollection',
+  'Cash',
+  'DebitCard',
+  'CreditCard',
+  'ReceivedElectronically',
+  'ReceivedCash',
+  'ToSettle',
+  'PaidByEmployee',
+] as const;
+
+/**
+ * Added when a purchase invoice got no verdict from Yuki while the server has no API client
+ * configured: a fault, an HTTP error or an answer without counters. Not added once Yuki has judged
+ * the invoice itself (failed, skipped), because the session was evidently accepted then.
+ */
+const NO_API_CLIENT_HINT =
+  "No Client-ID and Secret are configured, and Yuki's documentation says the Purchase web service needs them " +
+  'next to the API key. Request them from Yuki and set YUKI_CLIENT_ID and YUKI_CLIENT_SECRET, or clientId and ' +
+  'clientSecret for this administration in the keys file.';
 
 // ── process_sales_invoice ─────────────────────────────────────────────────────
 
@@ -538,7 +601,7 @@ export function registerInvoiceWriteTools(server: McpServer, client: YukiClient)
         });
 
         // Yuki answers HTTP 200 even when an invoice is rejected; its own counters decide.
-        const outcome = readSalesInvoiceOutcome(result);
+        const outcome = readInvoiceOutcome(result);
         const ok = outcome.status === 'succeeded';
 
         return {
@@ -565,70 +628,122 @@ export function registerInvoiceWriteTools(server: McpServer, client: YukiClient)
   /**
    * process_purchase_invoice
    *
-   * Book an incoming purchase invoice in Yuki.
-   * Optionally attach the original PDF as a base64 string.
+   * Book an incoming purchase invoice in Yuki, together with the original document that Yuki
+   * requires with it.
    *
    * Use this when:
    *   - An incoming invoice from a supplier needs to be booked
    *   - OCR has extracted invoice data from a PDF and it must be recorded
    *   - Automating the AP (accounts payable) workflow
    *
-   * Note: Purchase.asmx uses sessionId / administrationId (lowercase d).
+   * Note: Purchase.asmx uses sessionId / administrationId (lowercase d), and it is the one service
+   * that wants a session opened with an API client (AuthenticateClient) instead of the API key alone.
    * Rate cost: 1 request.
    */
   server.registerTool(
     'process_purchase_invoice',
     {
       description:
-        'Book an incoming purchase invoice in Yuki. ' +
-        'Accepts invoice totals, supplier contact, and line items. ' +
-        'Optionally attach the original PDF as a base64 string. ' +
-        'Returns the Yuki response including the assigned document ID. ' +
-        "KNOWN LIMITATION in this version: the request does not pass Yuki's validation, so do not rely on " +
-        'this tool. Use upload_document to hand a purchase invoice to Yuki instead.',
+        'Book an incoming purchase invoice in Yuki from its totals, supplier and lines, together with the ' +
+        'original document, which Yuki requires (documentFileName and documentBase64). ' +
+        'process=true books the invoice without approval; process=false leaves it for the accountant. ' +
+        'Yuki matches the supplier on contactCode, then on fullName, and creates it when neither matches. ' +
+        'The server needs a Client-ID and Secret next to the API key: Yuki issues them on request for its ' +
+        'Purchase web service. ' +
+        "Returns success, a status (succeeded, failed, skipped or unknown) and Yuki's response. " +
+        'On skipped or unknown, check in Yuki before sending the invoice again. ' +
+        "KNOWN LIMITATION in this version: the request passes Yuki's published schema, but the tool has not " +
+        'been run against Yuki itself, which takes that Client-ID and Secret. Check the result in Yuki.',
       inputSchema: {
-        reference: z.string().optional().describe("Supplier's invoice number"),
+        reference: z.string().min(1).describe("Supplier's invoice number"),
         date: z.string().describe('Invoice date in YYYY-MM-DD format'),
-        dueDate: z.string().optional().describe('Payment due date in YYYY-MM-DD format'),
-        invoiceAmount: z.number().describe('Total invoice amount including VAT'),
-        invoiceVatAmount: z.number().describe('Total VAT amount on the invoice'),
-        contact: ContactSchema.describe('Supplier contact details'),
+        dueDate: z
+          .string()
+          .optional()
+          .describe('Payment due date in YYYY-MM-DD format. Omit to use the payment term Yuki has for the supplier.'),
+        invoiceAmount: z.number().describe('Total invoice amount including VAT, at most two decimals'),
+        invoiceVatAmount: z.number().describe('Total VAT amount on the invoice, at most two decimals'),
+        contact: PurchaseContactSchema.describe(
+          'Supplier contact details. When contactCode matches, Yuki overwrites the address of the existing ' +
+            'contact with the values given here; when only the name matches, it fills in empty fields.',
+        ),
         lines: z
           .array(
             z.object({
-              description: z.string().optional().describe('Line item description'),
-              lineAmount: z.number().describe('Line amount excluding VAT'),
-              lineVatType: z
-                .number()
+              description: z
+                .string()
                 .optional()
-                .default(2)
-                .describe('VAT type code: 1=None, 2=21% NL, 3=9% NL, 4=0% NL, 5=EU (see Yuki docs)'),
-              lineVatPercentage: z
-                .number()
-                .optional()
-                .describe('VAT percentage (e.g. 21). Derived from lineVatType if omitted.'),
+                .describe('Line description. Yuki uses the subject of the invoice when it is omitted.'),
               glAccountCode: z
                 .string()
                 .optional()
-                .describe("GL account code to post this line to (e.g. '4000' for cost of goods)"),
-              vatDeductibilityPercentage: z
+                .describe(
+                  "GL account code to post this line to (e.g. '4000' for cost of goods). " +
+                    'Yuki picks a default account when it is omitted or does not exist.',
+                ),
+              lineAmount: z.number().describe('Line amount excluding VAT, at most two decimals'),
+              lineVatType: z
+                .number()
+                .int()
+                .min(0)
+                .max(9999)
+                .describe(
+                  "Yuki's numeric VAT type for this line. There is no default: look it up in Yuki under " +
+                    'Settings > VAT rates. A standard Dutch administration has 11 = input tax (21, 9 or 0%), ' +
+                    '5 = reverse-charged VAT, 12 = import from outside the EU, 13 = acquisition inside the EU, ' +
+                    '16 = non-deductible and 0 = exempt. Types 1 and 2 are the high and low rate of sales invoices.',
+                ),
+              lineVatPercentage: z
                 .number()
                 .optional()
-                .default(100)
-                .describe('Deductible VAT percentage (0-100). Use <100 for partially deductible costs.'),
+                .describe(
+                  'VAT percentage of the line (e.g. 21), at most two decimals. Yuki advises to leave it out and ' +
+                    'calculates the VAT from invoiceAmount and invoiceVatAmount; send it when one invoice mixes rates.',
+                ),
+              lineVatDescription: z
+                .string()
+                .optional()
+                .describe(
+                  "Description of the VAT code as Settings > VAT rates shows it (e.g. 'VAT 21%'). Yuki finds the " +
+                    'VAT code by lineVatType together with this description and the percentage.',
+                ),
+              vatDeductibilityPercentage: z
+                .number()
+                .int()
+                .min(0)
+                .max(100)
+                .optional()
+                .describe(
+                  'Deductible share of the VAT as a whole percentage (0-100), for partially deductible costs. ' +
+                    'Omit to use the default Yuki has for the GL account.',
+                ),
             }),
           )
           .min(1)
           .describe('Invoice line items'),
         paymentMethod: z
-          .enum(['Transfer', 'DirectCollection', 'Cash', 'DebitCard', 'CreditCard'])
+          .enum(PURCHASE_PAYMENT_METHODS)
           .optional()
-          .default('Transfer'),
-        currency: z.string().optional().default('EUR'),
-        process: z.boolean().optional().default(true).describe('Immediately process/finalise in Yuki'),
-        documentFileName: z.string().optional().describe("PDF filename (e.g. 'invoice-2024-0042.pdf')"),
-        documentBase64: z.string().optional().describe('PDF content encoded as base64 string'),
-        remarks: z.string().optional(),
+          .default('ElectronicTransfer')
+          .describe('How the invoice is paid. ElectronicTransfer needs contact.bankAccount.'),
+        currency: z.string().optional().default('EUR').describe('ISO 4217 currency code'),
+        process: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe(
+            'true books the invoice at once, without approval in Yuki. ' +
+              'false stores it unprocessed, for the accountant to process in Yuki.',
+          ),
+        documentFileName: z
+          .string()
+          .min(5)
+          .describe("File name of the original document, with its extension (e.g. 'invoice-2024-0042.pdf')"),
+        documentBase64: z
+          .string()
+          .min(1)
+          .describe('The original document, a PDF according to Yuki, as a base64 string without a data: prefix'),
+        remarks: z.string().optional().describe('Internal note stored with the invoice'),
         administrationId: z
           .string()
           .optional()
@@ -651,11 +766,14 @@ export function registerInvoiceWriteTools(server: McpServer, client: YukiClient)
       remarks,
       administrationId,
     }) => {
+      // Whether the session carried the API client; undefined until a session has been opened
+      let usedApiClient: boolean | undefined;
+
       try {
         const adminId = administrationId ?? client.defaultDomainId;
         if (!adminId) throw new Error('administrationId is required (or set YUKI_DOMAIN_ID env var)');
 
-        const sessionId = await client.getSessionID(adminId);
+        // Build the document first: invalid input should fail before a request is spent on it
         const xmlDoc = buildPurchaseInvoiceXml({
           reference,
           date,
@@ -672,25 +790,68 @@ export function registerInvoiceWriteTools(server: McpServer, client: YukiClient)
           remarks,
         });
 
-        // Purchase.asmx uses sessionId / administrationId (lowercase d)
+        // The Purchase web service wants a session that carries Yuki's API client next to the API key.
+        // Without one configured the ordinary session is tried, and Yuki decides.
+        const clientSessionId = await client.getClientSessionID(adminId);
+        const sessionId = clientSessionId ?? (await client.getSessionID(adminId));
+        usedApiClient = clientSessionId !== undefined;
+
+        // Purchase.asmx uses sessionId / administrationId (lowercase d). The WSDL also lists an
+        // optional disableAutoCorrect, which Yuki does not document; it is left out.
         const result = await client.callSoap({
           service: 'Purchase.asmx',
           method: 'ProcessPurchaseInvoices',
           params: {
             sessionId,
             administrationId: adminId,
-            disableAutoCorrect: '',
             xmlDoc: new XmlValue(xmlDoc),
           },
         });
 
+        // Yuki answers HTTP 200 even when an invoice is rejected; its own counters decide.
+        const outcome = readInvoiceOutcome(result);
+        const ok = outcome.status === 'succeeded';
+
         return {
-          content: [{ type: 'text' as const, text: JSON.stringify({ success: true, reference, result }, null, 2) }],
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify(
+                {
+                  success: ok,
+                  ...outcome,
+                  ...(outcome.status === 'unknown' && !usedApiClient ? { hint: NO_API_CLIENT_HINT } : {}),
+                  reference,
+                  result,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+          ...(ok ? {} : { isError: true }),
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        // No answer is not a refusal: the request may have reached Yuki before the connection failed
+        const unanswered = message.startsWith('Network error')
+          ? {
+              status: 'unknown' as const,
+              message:
+                'Yuki did not answer, so it is unknown whether the invoice was booked. ' +
+                'Check in Yuki whether it exists before sending it again.',
+            }
+          : {};
+        // A refusal by Yuki itself (a fault or an HTTP error) is where a missing API client would show
+        const refused = /^(SOAP Fault|HTTP \d)/.test(message);
+        const hint = refused && usedApiClient === false ? { hint: NO_API_CLIENT_HINT } : {};
         return {
-          content: [{ type: 'text' as const, text: JSON.stringify({ success: false, error: message }, null, 2) }],
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ success: false, ...unanswered, error: message, ...hint }, null, 2),
+            },
+          ],
           isError: true,
         };
       }
@@ -781,41 +942,63 @@ function buildSalesInvoiceXml(args: {
 </SalesInvoices>`;
 }
 
-/** Build the xmlDoc string for ProcessPurchaseInvoices. */
+/**
+ * Build the xmlDoc string for ProcessPurchaseInvoices.
+ *
+ * Element order follows PurchaseInvoices.xsd, which Yuki validates as a sequence before it processes
+ * anything. Amounts and percentages are written with two decimals and dates as plain calendar dates,
+ * because the schema restricts both.
+ *
+ * Source: http://www.yukiworks.nl/schemas/PurchaseInvoices.xsd
+ */
 function buildPurchaseInvoiceXml(args: {
-  reference?: string;
+  reference: string;
   date: string;
   dueDate?: string;
   invoiceAmount: number;
   invoiceVatAmount: number;
-  contact: z.infer<typeof ContactSchema>;
+  contact: z.infer<typeof PurchaseContactSchema>;
   lines: Array<{
     description?: string;
-    lineAmount: number;
-    lineVatType?: number;
-    lineVatPercentage?: number;
     glAccountCode?: string;
+    lineAmount: number;
+    lineVatType: number;
+    lineVatPercentage?: number;
+    lineVatDescription?: string;
     vatDeductibilityPercentage?: number;
   }>;
   paymentMethod?: string;
   currency?: string;
   process?: boolean;
-  documentFileName?: string;
-  documentBase64?: string;
+  documentFileName: string;
+  documentBase64: string;
   remarks?: string;
 }): string {
   const x = escapeXml;
   const { contact } = args;
 
+  const reference = args.reference.trim();
+  if (!reference) throw new Error('reference is required: the invoice number of the supplier');
+
+  const documentFileName = args.documentFileName.trim();
+  if ([...documentFileName].length < 5) {
+    throw new Error("documentFileName must be the file name with its extension, e.g. 'invoice-2024-0042.pdf'");
+  }
+
+  if (contact.countryCode && !/^[A-Za-z]{2}$/.test(contact.countryCode)) {
+    throw new Error(`contact.countryCode must be a two-letter ISO 3166-1 code, got "${contact.countryCode}"`);
+  }
+
   const linesXml = args.lines
     .map(
-      (line) => `
+      (line, index) => `
       <InvoiceLine>
         ${line.description ? `<Description>${x(line.description)}</Description>` : ''}
-        <LineAmount>${line.lineAmount}</LineAmount>
-        <LineVATType>${line.lineVatType ?? 2}</LineVATType>
-        ${line.lineVatPercentage !== undefined ? `<LineVATPercentage>${line.lineVatPercentage}</LineVATPercentage>` : ''}
         ${line.glAccountCode ? `<GLAccountCode>${x(line.glAccountCode)}</GLAccountCode>` : ''}
+        <LineAmount>${formatDecimal(`lines[${index}].lineAmount`, line.lineAmount)}</LineAmount>
+        ${line.lineVatPercentage !== undefined ? `<LineVATPercentage>${formatDecimal(`lines[${index}].lineVatPercentage`, line.lineVatPercentage)}</LineVATPercentage>` : ''}
+        <LineVATType>${line.lineVatType}</LineVATType>
+        ${line.lineVatDescription ? `<LineVATDescription>${x(line.lineVatDescription)}</LineVATDescription>` : ''}
         ${line.vatDeductibilityPercentage !== undefined ? `<VATDeductibilityPercentage>${line.vatDeductibilityPercentage}</VATDeductibilityPercentage>` : ''}
       </InvoiceLine>`,
     )
@@ -825,31 +1008,33 @@ function buildPurchaseInvoiceXml(args: {
                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <PurchaseInvoice>
     <Process>${args.process ?? true}</Process>
-    ${args.reference ? `<Reference>${x(args.reference)}</Reference>` : ''}
-    <Date>${x(args.date)}</Date>
-    ${args.dueDate ? `<DueDate>${x(args.dueDate)}</DueDate>` : ''}
-    <InvoiceAmount>${args.invoiceAmount}</InvoiceAmount>
-    <InvoiceVATAmount>${args.invoiceVatAmount}</InvoiceVATAmount>
+    <Reference>${x(reference)}</Reference>
+    <Date>${formatDate('date', args.date)}</Date>
+    ${args.dueDate ? `<DueDate>${formatDate('dueDate', args.dueDate)}</DueDate>` : ''}
+    <InvoiceAmount>${formatDecimal('invoiceAmount', args.invoiceAmount)}</InvoiceAmount>
+    <InvoiceVATAmount>${formatDecimal('invoiceVatAmount', args.invoiceVatAmount)}</InvoiceVATAmount>
     <Currency>${x(args.currency ?? 'EUR')}</Currency>
-    <PaymentMethod>${x(args.paymentMethod ?? 'Transfer')}</PaymentMethod>
+    <PaymentMethod>${x(args.paymentMethod ?? 'ElectronicTransfer')}</PaymentMethod>
     ${args.remarks ? `<Remarks>${x(args.remarks)}</Remarks>` : ''}
-    ${args.documentFileName ? `<DocumentFileName>${x(args.documentFileName)}</DocumentFileName>` : ''}
-    ${args.documentBase64 ? `<DocumentBase64>${args.documentBase64}</DocumentBase64>` : ''}
+    <DocumentFileName>${x(documentFileName)}</DocumentFileName>
+    <DocumentBase64>${cleanBase64('documentBase64', args.documentBase64)}</DocumentBase64>
     <Contact>
       ${contact.contactCode ? `<ContactCode>${x(contact.contactCode)}</ContactCode>` : ''}
       <FullName>${x(contact.fullName)}</FullName>
       ${contact.firstName ? `<FirstName>${x(contact.firstName)}</FirstName>` : ''}
       ${contact.lastName ? `<LastName>${x(contact.lastName)}</LastName>` : ''}
-      ${contact.emailAddress ? `<EmailAddress>${x(contact.emailAddress)}</EmailAddress>` : ''}
       ${contact.countryCode ? `<CountryCode>${x(contact.countryCode)}</CountryCode>` : ''}
       ${contact.city ? `<City>${x(contact.city)}</City>` : ''}
       ${contact.zipcode ? `<Zipcode>${x(contact.zipcode)}</Zipcode>` : ''}
       ${contact.addressLine1 ? `<AddressLine_1>${x(contact.addressLine1)}</AddressLine_1>` : ''}
-      ${contact.vatNumber ? `<VATNumber>${x(contact.vatNumber)}</VATNumber>` : ''}
+      ${contact.addressLine2 ? `<AddressLine_2>${x(contact.addressLine2)}</AddressLine_2>` : ''}
+      ${contact.emailAddress ? `<EmailAddress>${x(contact.emailAddress)}</EmailAddress>` : ''}
       ${contact.cocNumber ? `<CoCNumber>${x(contact.cocNumber)}</CoCNumber>` : ''}
+      ${contact.vatNumber ? `<VATNumber>${x(contact.vatNumber)}</VATNumber>` : ''}
+      ${contact.contactType ? `<ContactType>${x(contact.contactType)}</ContactType>` : ''}
       ${contact.bankAccount ? `<BankAccount>${x(contact.bankAccount)}</BankAccount>` : ''}
       ${contact.bic ? `<BIC>${x(contact.bic)}</BIC>` : ''}
-      ${contact.contactType ? `<ContactType>${x(contact.contactType)}</ContactType>` : ''}
+      ${contact.phone ? `<PhoneHome>${x(contact.phone)}</PhoneHome>` : ''}
     </Contact>
     <InvoiceLines>${linesXml}
     </InvoiceLines>
@@ -857,32 +1042,45 @@ function buildPurchaseInvoiceXml(args: {
 </PurchaseInvoices>`;
 }
 
-/** Unwrap the parsed SOAP outstanding-items result into a flat array. */
-function normalizeItems(result: unknown): unknown[] {
-  if (!result) return [];
-  if (Array.isArray(result)) return result;
-
-  const rec = result as Record<string, unknown>;
-
-  // Common Yuki wrappers for outstanding items
-  const wrappers = ['DebtorItems', 'CreditorItems', 'OutstandingItems', 'Items', 'Rows'];
-  const itemTags = ['DebtorItem', 'CreditorItem', 'OutstandingItem', 'Item', 'Row'];
-
-  for (const wrapper of wrappers) {
-    const c = rec[wrapper];
-    if (!c) continue;
-    if (Array.isArray(c)) return c;
-    const inner = c as Record<string, unknown>;
-    for (const tag of itemTags) {
-      if (Array.isArray(inner[tag])) return inner[tag] as unknown[];
-      if (inner[tag]) return [inner[tag]];
-    }
+/**
+ * Write a number for a decimal element that Yuki's schema limits to two fraction digits and twelve
+ * digits in all. A value with more decimals is refused instead of rounded: the caller should decide
+ * what an amount is, not this function. Floating-point noise such as 19.990000000000002 is accepted.
+ */
+function formatDecimal(name: string, value: number): string {
+  const hundredths = Math.round(value * 100);
+  // Compare against the amount itself, with a tolerance that grows with it: the gap between two
+  // neighbouring floating-point numbers does, and an absolute tolerance would refuse large amounts.
+  const noise = Math.max(1e-9, Math.abs(value) * 1e-14);
+  if (!Number.isFinite(value) || Math.abs(value - hundredths / 100) > noise) {
+    throw new Error(`${name} takes at most two decimals, got ${value}`);
   }
-
-  for (const tag of itemTags) {
-    if (Array.isArray(rec[tag])) return rec[tag] as unknown[];
-    if (rec[tag]) return [rec[tag]];
+  if (Math.abs(hundredths) >= 1e12) {
+    throw new Error(`${name} is too large: Yuki takes at most ten digits before the decimal point`);
   }
+  return (hundredths / 100).toFixed(2);
+}
 
-  return [result];
+/** Check that a value is a real calendar date in YYYY-MM-DD form, which is what the schema's xs:date takes. */
+function formatDate(name: string, value: string): string {
+  const date = value.trim();
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : undefined;
+  const valid = parsed && !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+  // xs:date has no year 0000
+  if (!valid || date.startsWith('0000')) {
+    throw new Error(`${name} must be a calendar date in YYYY-MM-DD format, got "${value}"`);
+  }
+  return date;
+}
+
+/**
+ * Strip whitespace from base64 content and check that it is canonical base64, as xs:base64Binary
+ * demands: decoding and encoding it again must give the same text.
+ */
+function cleanBase64(name: string, value: string): string {
+  const data = value.replace(/\s+/g, '');
+  if (data === '' || Buffer.from(data, 'base64').toString('base64') !== data) {
+    throw new Error(`${name} must be the content of the file as a base64 string, without a data: prefix`);
+  }
+  return data;
 }

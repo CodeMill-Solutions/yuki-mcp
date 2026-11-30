@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { readFileSync, existsSync } from 'fs';
 import { basename } from 'path';
 import { YukiClient } from '../yuki-client.js';
+import { rowsOf } from './rows.js';
 import { openScopedSession, sessionScope } from './session-scope.js';
 
 /**
@@ -290,7 +291,8 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
     {
       description:
         'List documents in a Yuki archive folder. ' +
-        'Returns document IDs, file names, dates, and amounts. ' +
+        'Returns count and documents: one entry per document with its ID (@_ID), subject, file name, date and ' +
+        'amount. An empty folder gives count 0 and an empty list. ' +
         'Call get_document_folders first to find the correct folder ID. ' +
         'Use the returned document ID with get_document or download_document.',
       inputSchema: {
@@ -350,7 +352,7 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
           },
         });
 
-        const documents = normalizeDocuments(result);
+        const documents = rowsOf(result, 'Document', 'Documents');
 
         return {
           content: [
@@ -398,6 +400,8 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
     {
       description:
         'Search for documents in a Yuki archive folder by text. ' +
+        'Returns count and documents in the form of list_documents, with the folder and tab of each document; ' +
+        'no match gives count 0 and an empty list. ' +
         'Call get_document_folders first to find the folderID. ' +
         'searchOption filters which field to match: All (default), Contact, Subject, Tag, Creator, or Type. ' +
         'tabID scopes the search to a folder tab — use 0 to search all tabs.',
@@ -479,7 +483,7 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
           },
         });
 
-        const documents = normalizeDocuments(result);
+        const documents = rowsOf(result, 'Document', 'Documents');
 
         return {
           content: [
@@ -521,7 +525,8 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
     {
       description:
         'Retrieve metadata for a single archived document by its Yuki document ID. ' +
-        'Returns file name, folder, date, amount, and status. ' +
+        'Returns count and documents: a list with the one document (file name, folder, tab, date, amount), ' +
+        'in the form of search_documents. An unknown ID gives count 0 and an empty list. ' +
         'Use list_documents or search_documents to find document IDs. ' +
         'To download the file binary use download_document.',
       inputSchema: {
@@ -545,11 +550,14 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
           params: { sessionID, administrationID: adminId, documentID: documentId },
         });
 
+        // <Documents><Document>, as list_documents; an unknown ID gives an empty <Documents />
+        const documents = rowsOf(result, 'Document', 'Documents');
+
         return {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify({ success: true, documentId, result }, null, 2),
+              text: JSON.stringify({ success: true, documentId, count: documents.length, documents }, null, 2),
             },
           ],
         };
@@ -642,6 +650,7 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
     {
       description:
         'List available cost categories (GL cost accounts) for document uploads. ' +
+        'Returns count and costCategories: one entry per category with the GL code as @_ID and a Description. ' +
         'Use the returned GL codes as the costCategory parameter in upload_document.',
       inputSchema: {
         administrationId: z
@@ -663,11 +672,13 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
           params: { sessionID, administrationID: adminId },
         });
 
+        const costCategories = rowsOf(result, 'CostCategory', 'CostCategories');
+
         return {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify({ success: true, result }, null, 2),
+              text: JSON.stringify({ success: true, count: costCategories.length, costCategories }, null, 2),
             },
           ],
         };
@@ -694,6 +705,7 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
     {
       description:
         'List all archive folders in the Yuki administration. ' +
+        'Returns count and folders: one entry per folder with the folder ID as @_ID and a Description. ' +
         'Use this to find the correct folder ID to pass to upload_document.',
       inputSchema: {
         administrationId: z
@@ -720,11 +732,13 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
           },
         });
 
+        const folders = rowsOf(result, 'DocumentFolder', 'DocumentFolders');
+
         return {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify({ success: true, result }, null, 2),
+              text: JSON.stringify({ success: true, count: folders.length, folders }, null, 2),
             },
           ],
         };
@@ -742,34 +756,4 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
       }
     },
   );
-}
-
-/** Unwrap a parsed SOAP documents result into a flat array. */
-function normalizeDocuments(result: unknown): unknown[] {
-  if (!result) return [];
-  if (Array.isArray(result)) return result;
-
-  const rec = result as Record<string, unknown>;
-  const wrappers = ['Documents', 'SearchResults', 'Rows'];
-  const itemTags = ['Document', 'SearchResult', 'Row'];
-
-  for (const wrapper of wrappers) {
-    if (!(wrapper in rec)) continue;
-    const c = rec[wrapper];
-    // An empty folder, or a search without matches, comes back as an empty wrapper element
-    if (c === '' || c === null || c === undefined) return [];
-    if (Array.isArray(c)) return c;
-    const inner = c as Record<string, unknown>;
-    for (const tag of itemTags) {
-      if (Array.isArray(inner[tag])) return inner[tag] as unknown[];
-      if (inner[tag]) return [inner[tag]];
-    }
-  }
-
-  for (const tag of itemTags) {
-    if (Array.isArray(rec[tag])) return rec[tag] as unknown[];
-    if (rec[tag]) return [rec[tag]];
-  }
-
-  return [result];
 }

@@ -1,13 +1,15 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { YukiClient } from '../yuki-client.js';
+import { rowsOf } from './rows.js';
 
 
 /**
  * Register tools for working with the Yuki chart of accounts.
  *
- * GLAccountBalance returns all GL accounts with their balance at a given date.
- * This is the closest the Yuki SOAP API comes to a "list all GL accounts" call.
+ * GLAccountBalance returns the GL accounts that Yuki has bookings for up to a given date,
+ * with that balance. The whole chart of accounts is GetGLAccountScheme, see
+ * get_gl_account_scheme.
  *
  * Yuki service: Accounting.asmx
  * Method:       GLAccountBalance(sessionID, administrationID, transactionDate)
@@ -16,8 +18,8 @@ export function registerAccountingTools(server: McpServer, client: YukiClient): 
   /**
    * get_gl_accounts
    *
-   * Retrieve all GL accounts (grootboekrekeningen) with their balance at a
-   * given date. Returns account code, name, and debit/credit balance.
+   * Retrieve the GL accounts (grootboekrekeningen) with bookings up to a
+   * given date. Returns the account code, balance type, description and amount.
    *
    * Use this to:
    *   - Find the GL account code for a bank account before calling get_transactions
@@ -30,9 +32,12 @@ export function registerAccountingTools(server: McpServer, client: YukiClient): 
     'get_gl_accounts',
     {
       description:
-        'Retrieve all GL accounts (grootboekrekeningen) with their balance at a given date. ' +
+        'Retrieve the balance of GL accounts (grootboekrekeningen) on a given date. ' +
         'Use this to find account codes (e.g. bank account codes) or get a financial snapshot. ' +
-        "Defaults to today's date if no date is provided.",
+        'Yuki sends the accounts that were booked on, not the whole chart: get_gl_account_scheme lists every account. ' +
+        'Returns count and accounts: one entry per account with @_Code, @_BalanceType (B for a balance sheet ' +
+        'account, W for a profit and loss account), Description and Amount. No accounts gives count 0 and an ' +
+        "empty list. Defaults to today's date if no date is provided.",
       inputSchema: {
         date: z.string().optional().describe('Date for the balance snapshot in YYYY-MM-DD format. Defaults to today.'),
         administrationId: z
@@ -63,7 +68,8 @@ export function registerAccountingTools(server: McpServer, client: YukiClient): 
           },
         });
 
-        const accounts = normalizeGLAccounts(result);
+        // Both balance methods answer <GLAccountBalance><GLAccount Code="…" BalanceType="…">
+        const accounts = rowsOf(result, 'GLAccount', 'GLAccountBalance');
 
         return {
           content: [
@@ -122,9 +128,10 @@ export function registerAccountingExtendedTools(server: McpServer, client: YukiC
     'get_gl_accounts_fiscal',
     {
       description:
-        'Retrieve all GL accounts with their balance including fiscal corrections (fiscale stand). ' +
+        'Retrieve the balance of GL accounts on a given date, including fiscal corrections (fiscale stand). ' +
         'Use this for balance sheet and P&L views that must match Yuki fiscal reports. ' +
-        'For the commercial/operational view use get_gl_accounts instead.',
+        'For the commercial/operational view use get_gl_accounts instead. ' +
+        'Returns count and accounts in the same form as get_gl_accounts.',
       inputSchema: {
         date: z
           .string()
@@ -150,7 +157,8 @@ export function registerAccountingExtendedTools(server: McpServer, client: YukiC
           params: { sessionID, administrationID: adminId, transactionDate },
         });
 
-        const accounts = normalizeGLAccounts(result);
+        // Both balance methods answer <GLAccountBalance><GLAccount Code="…" BalanceType="…">
+        const accounts = rowsOf(result, 'GLAccount', 'GLAccountBalance');
 
         return {
           content: [
@@ -242,33 +250,4 @@ export function registerAccountingExtendedTools(server: McpServer, client: YukiC
       }
     },
   );
-}
-
-/** Unwrap the parsed SOAP GL account balance result into a flat array. */
-function normalizeGLAccounts(result: unknown): unknown[] {
-  if (!result) return [];
-  if (Array.isArray(result)) return result;
-
-  const rec = result as Record<string, unknown>;
-
-  const wrappers = ['GLAccounts', 'Accounts', 'Rows'];
-  const itemTags = ['GLAccount', 'Account', 'Row'];
-
-  for (const wrapper of wrappers) {
-    const c = rec[wrapper];
-    if (!c) continue;
-    if (Array.isArray(c)) return c;
-    const inner = c as Record<string, unknown>;
-    for (const tag of itemTags) {
-      if (Array.isArray(inner[tag])) return inner[tag] as unknown[];
-      if (inner[tag]) return [inner[tag]];
-    }
-  }
-
-  for (const tag of itemTags) {
-    if (Array.isArray(rec[tag])) return rec[tag] as unknown[];
-    if (rec[tag]) return [rec[tag]];
-  }
-
-  return [result];
 }

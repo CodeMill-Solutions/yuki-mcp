@@ -71,7 +71,13 @@ export function resolveBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
 export const YUKI_BASE_URL = resolveBaseUrl();
 const YUKI_NAMESPACE = 'http://www.theyukicompany.com/';
 
-// Tags that should always be treated as arrays even when there is only one element
+// Tags whose elements are the rows of a list. One row comes back as a list of one, so that a list
+// has the same form whether it holds one row or several.
+//
+// This holds for an element with child elements only. The same name is also used for a single
+// value: <Contact> is a row of SearchContacts and the name of the contact on an outstanding item,
+// <Folder ID="2">Verkoop</Folder> is the folder of a document. Such an element, with text and no
+// child elements, is given as the value it is (see `isArray` in the parser options).
 const ALWAYS_ARRAY_TAGS = new Set([
   // Administrations
   'Administration',
@@ -108,6 +114,121 @@ const ALWAYS_ARRAY_TAGS = new Set([
   'CostCategory',
   'Folder',
 ]);
+
+// ── Value typing ──────────────────────────────────────────────────────────────
+//
+// Yuki sends every value as text. Which of them become a JSON number or boolean is decided here,
+// in one place, and not by the XML parser's own guess. That guess read the GL account code 09000
+// as 9000, the phone number 0612345678 as 612345678, +31612345678 as 31612345678 and 1E5 as 100000,
+// and Yuki does not find an account, a contact or an invoice by the changed value.
+//
+// The rules, in this order:
+//   1. A field that holds a code, a registration number, a reference, a name, a description, a
+//      phone number, an address line or a bank account is text, whatever its value looks like.
+//   2. `true` and `false` are booleans, and a whole number without zeros in front is a number: a
+//      count, a file size, one of Yuki's numeric IDs.
+//   3. A number with a fraction is a number only in a field that holds a quantity: an amount, a
+//      balance, a percentage or a rate. Anywhere else `2024.10` may just as well be a label, and as
+//      a number it would lose its last zero.
+//   Everything else stays the string Yuki sent.
+
+/**
+ * A field whose lower-case name ends like this holds text: `GLAccountCode`, `Postcode`, `CoCNumber`,
+ * `FileName`, `BankAccount`.
+ */
+const TEXT_FIELD_ENDINGS = ['code', 'number', 'reference', 'name', 'subject', 'account'];
+
+/**
+ * A field whose lower-case name contains one of these holds text: `accountDescription`, `PhoneHome`,
+ * `MailAddressLine_1`. `descripton` is how GetGLAccountScheme spells its description.
+ */
+const TEXT_FIELD_PARTS = ['description', 'descripton', 'phone', 'mobile', 'addressline'];
+
+/** Text fields that the two lists above do not catch, by their lower-case name. */
+const TEXT_FIELD_NAMES = new Set([
+  'accountid', // GetStartBalanceByGlAccount: the GL account code
+  'contact', // the name of the contact on an outstanding item or a transaction
+  // names and labels whose field name does not say so
+  'project',
+  'company',
+  'folder',
+  'tab',
+  'foldertab',
+  'documentfolder',
+  'documentfoldertab',
+  'tag',
+  'tags',
+  'iban',
+  'bic',
+  'filedata', // GetTransactionDocument: base64
+  'documentbinarydataresult', // DocumentBinaryData: base64
+]);
+
+function isTextField(name: string): boolean {
+  const field = name.toLowerCase();
+  return (
+    TEXT_FIELD_NAMES.has(field) ||
+    TEXT_FIELD_ENDINGS.some((ending) => field.endsWith(ending)) ||
+    TEXT_FIELD_PARTS.some((part) => field.includes(part))
+  );
+}
+
+/**
+ * A field whose lower-case name contains one of these, or ends in `rate`, holds a quantity:
+ * `OpenAmount`, `startBalance`, `deductableVATPercentage`, `NetRevenueResult`, `budgetSales`,
+ * `currencyRate`. Together they cover every name that Yuki's WSDLs type as a decimal.
+ */
+const QUANTITY_FIELD_PARTS = ['amount', 'balance', 'percentage', 'revenue', 'budget'];
+
+function isQuantityField(name: string): boolean {
+  const field = name.toLowerCase();
+  return field.endsWith('rate') || QUANTITY_FIELD_PARTS.some((part) => field.includes(part));
+}
+
+/** A whole number: an optional minus sign, no zeros in front, at most 15 digits. `42`, `-7`, `0`. */
+const WHOLE_NUMBER = /^-?(?:0|[1-9]\d{0,14})$/;
+
+/** A number with a fraction, the way Yuki writes amounts and rates: `-6500.00`, `0.75`, `1.000000`. */
+const FRACTION_NUMBER = /^-?(?:0|[1-9]\d{0,14})\.\d{1,20}$/;
+
+/** A double holds 15 significant decimal digits exactly. */
+const MAX_SIGNIFICANT_DIGITS = 15;
+
+/**
+ * Type one value from a Yuki response: the text of the element or attribute called `field`.
+ *
+ * Returns the text itself unless it is `true`, `false`, a whole number, or a number with a fraction
+ * in a quantity field, so that no digit, sign or zero is lost on the way. `09000`, `+31612345678`,
+ * `1E5`, `0x1A` and a run of more than 15 digits are never numbers.
+ */
+export function parseYukiValue(field: string, text: string): string | number | boolean {
+  if (isTextField(field)) return text;
+
+  // Only the text of a CDATA section arrives with spaces around it; the parser trims the rest
+  const value = text.trim();
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if (WHOLE_NUMBER.test(value)) return toNumber(value);
+
+  if (FRACTION_NUMBER.test(value) && isQuantityField(field)) {
+    // The digits that carry the value: no sign, no point, no zeros in front or at the end
+    const significant = value.replace(/0+$/, '').replace(/[-.]/g, '').replace(/^0+/, '');
+    if (significant.length <= MAX_SIGNIFICANT_DIGITS) return toNumber(value);
+  }
+  return text;
+}
+
+function toNumber(value: string): number {
+  const number = Number(value);
+  return number === 0 ? 0 : number; // "-0.00" is 0, not -0
+}
+
+/** Local name of the element a parser path ends in: `soap:Envelope.soap:Body.R.CostCategory` gives `CostCategory`. */
+function elementOfPath(path: unknown): string {
+  if (typeof path !== 'string') return '';
+  const last = path.slice(path.lastIndexOf('.') + 1);
+  return last.slice(last.indexOf(':') + 1);
+}
 
 /**
  * Wraps a raw XML string so it is embedded directly into the SOAP body
@@ -151,21 +272,34 @@ export interface SoapCallOptions {
 // can share the exact same resolution logic.
 
 /**
+ * An API client: the Client-ID and Secret that Yuki issues on request, to be used next to an API
+ * key. The Purchase web service only accepts a session that was opened with one
+ * (`AuthenticateClient`); every other service works with the API key alone.
+ */
+export interface ClientCredentials {
+  clientId: string;
+  clientSecret: string;
+}
+
+/**
  * Credentials for one administration from the keys file: its API key and the
  * API base URL to call for it. A keys-file value is either a bare API key
  * (string, server-wide region) or an object with an optional `region` or
- * `baseUrl` override:
+ * `baseUrl` override, and optionally the API client for the Purchase web service:
  *
  *   {
  *     "<administrationId>": "<apiKey>",
  *     "<administrationId>": { "apiKey": "<apiKey>", "region": "be" },
- *     "<administrationId>": { "apiKey": "<apiKey>", "baseUrl": "https://…/ws/" }
+ *     "<administrationId>": { "apiKey": "<apiKey>", "baseUrl": "https://…/ws/" },
+ *     "<administrationId>": { "apiKey": "<apiKey>", "clientId": "<id>", "clientSecret": "<secret>" }
  *   }
  */
 export interface AdministrationCredentials {
   apiKey: string;
   /** Resolved API base URL for this administration (per-entry override or the server default). */
   baseUrl: string;
+  /** API client of this entry. Absent when the entry has none: the server-wide one then applies. */
+  client?: ClientCredentials;
 }
 
 export interface LoadedApiKeys {
@@ -175,10 +309,58 @@ export interface LoadedApiKeys {
   map: Map<string, AdministrationCredentials>;
   /** True when the resolved file existed and was parsed. */
   found: boolean;
+  /**
+   * Problems that did not stop the load. An entry with half an API client (a `clientId` without
+   * `clientSecret`, or the other way round) is loaded without the client and reported here.
+   */
+  warnings: string[];
 }
 
 /** One value in the keys file, before validation. */
-type RawKeyEntry = string | { apiKey?: unknown; region?: unknown; baseUrl?: unknown } | null;
+type RawKeyEntry =
+  | string
+  | { apiKey?: unknown; region?: unknown; baseUrl?: unknown; clientId?: unknown; clientSecret?: unknown }
+  | null;
+
+/**
+ * Read a Client-ID and Secret that belong together. Both empty means "not configured"; only one of
+ * the two is a mistake and is reported, because a half-configured client would otherwise show up
+ * much later as a rejected purchase invoice.
+ */
+function readClientCredentials(
+  clientId: unknown,
+  clientSecret: unknown,
+  names: { id: string; secret: string; source: string },
+): ClientCredentials | undefined {
+  const id = typeof clientId === 'string' ? clientId.trim() : '';
+  const secret = typeof clientSecret === 'string' ? clientSecret.trim() : '';
+  if (!id && !secret) return undefined;
+  if (!id || !secret) {
+    const [present, missing] = id ? [names.id, names.secret] : [names.secret, names.id];
+    throw new Error(
+      `${names.source} sets ${present} without ${missing}. Yuki's API client consists of both: set both or neither.`,
+    );
+  }
+  return { clientId: id, clientSecret: secret };
+}
+
+/**
+ * The server-wide API client from `YUKI_CLIENT_ID` and `YUKI_CLIENT_SECRET`, or undefined when
+ * neither is set. Like the keys file, this is operator configuration: the client credentials are
+ * never taken from an MCP client.
+ */
+export function resolveClientCredentials(env: NodeJS.ProcessEnv = process.env): ClientCredentials | undefined {
+  return readClientCredentials(env['YUKI_CLIENT_ID'], env['YUKI_CLIENT_SECRET'], {
+    id: 'YUKI_CLIENT_ID',
+    secret: 'YUKI_CLIENT_SECRET',
+    source: 'The environment',
+  });
+}
+
+/** Whether two optional API clients are the same one. */
+function sameClient(a: ClientCredentials | undefined, b: ClientCredentials | undefined): boolean {
+  return a?.clientId === b?.clientId && a?.clientSecret === b?.clientSecret;
+}
 
 /**
  * Locate the keys file. The location is operator-controlled only —
@@ -195,8 +377,9 @@ export function resolveApiKeysFilePath(): string {
 export function loadApiKeysFile(defaultBaseUrl: string = YUKI_BASE_URL): LoadedApiKeys {
   const path = resolveApiKeysFilePath();
   const map = new Map<string, AdministrationCredentials>();
+  const warnings: string[] = [];
   if (!existsSync(path)) {
-    return { path, map, found: false };
+    return { path, map, found: false, warnings };
   }
   const text = readFileSync(path, 'utf-8');
   let parsed: unknown;
@@ -213,18 +396,27 @@ export function loadApiKeysFile(defaultBaseUrl: string = YUKI_BASE_URL): LoadedA
   const raw = parsed as Record<string, RawKeyEntry>;
   for (const [adminId, entry] of Object.entries(raw)) {
     if (!adminId) continue;
-    const credentials = parseKeyEntry(entry, defaultBaseUrl, `administration ${adminId} in ${path}`);
+    const credentials = parseKeyEntry(entry, defaultBaseUrl, `administration ${adminId} in ${path}`, warnings);
     if (credentials) map.set(adminId, credentials);
   }
-  return { path, map, found: true };
+  return { path, map, found: true, warnings };
 }
 
 /**
  * Validate one keys-file value. Entries without an API key are skipped (as
  * before); an unknown region throws so a typo is reported instead of silently
  * falling back to the default host.
+ *
+ * Half an API client does not throw. The client only matters for purchase
+ * invoices, and a throw would cost every administration in the file its key:
+ * the entry is loaded without the client and the problem is added to `warnings`.
  */
-function parseKeyEntry(entry: RawKeyEntry, defaultBaseUrl: string, source: string): AdministrationCredentials | null {
+function parseKeyEntry(
+  entry: RawKeyEntry,
+  defaultBaseUrl: string,
+  source: string,
+  warnings: string[],
+): AdministrationCredentials | null {
   if (typeof entry === 'string') {
     return entry ? { apiKey: entry, baseUrl: defaultBaseUrl } : null;
   }
@@ -233,8 +425,23 @@ function parseKeyEntry(entry: RawKeyEntry, defaultBaseUrl: string, source: strin
   const apiKey = typeof entry.apiKey === 'string' ? entry.apiKey.trim() : '';
   if (!apiKey) return null;
 
+  let client: ClientCredentials | undefined;
+  try {
+    client = readClientCredentials(entry.clientId, entry.clientSecret, {
+      id: '"clientId"',
+      secret: '"clientSecret"',
+      source: `The entry for ${source}`,
+    });
+  } catch (err) {
+    warnings.push(
+      `${err instanceof Error ? err.message : String(err)} The entry gets no API client of its own: ` +
+        'the server-wide one applies when YUKI_CLIENT_ID and YUKI_CLIENT_SECRET are set.',
+    );
+  }
+  const credentials = (baseUrl: string): AdministrationCredentials => ({ apiKey, baseUrl, ...(client && { client }) });
+
   if (typeof entry.baseUrl === 'string' && entry.baseUrl.trim()) {
-    return { apiKey, baseUrl: normalizeBaseUrl(entry.baseUrl) };
+    return credentials(normalizeBaseUrl(entry.baseUrl));
   }
   if (typeof entry.region === 'string' && entry.region.trim()) {
     const host = regionHost(entry.region);
@@ -244,9 +451,9 @@ function parseKeyEntry(entry: RawKeyEntry, defaultBaseUrl: string, source: strin
           'Alternatively set "baseUrl" to a full API URL.',
       );
     }
-    return { apiKey, baseUrl: host };
+    return credentials(host);
   }
-  return { apiKey, baseUrl: defaultBaseUrl };
+  return credentials(defaultBaseUrl);
 }
 
 /**
@@ -256,7 +463,7 @@ function parseKeyEntry(entry: RawKeyEntry, defaultBaseUrl: string, source: strin
 export interface ApiKeyReloadDiff {
   /** Keys that did not exist before this reload. */
   added: string[];
-  /** Keys that existed before but changed API key or host (session invalidated). */
+  /** Keys that existed before but changed API key, host or API client (session invalidated). */
   updated: string[];
   /** Keys that existed before but are no longer in the file (session invalidated). */
   removed: string[];
@@ -268,6 +475,8 @@ export class YukiClient {
   private readonly apiKey: string;
   private readonly domainId: string;
   private readonly baseUrl: string;
+  /** Server-wide API client (YUKI_CLIENT_ID / YUKI_CLIENT_SECRET); a keys-file entry may bring its own. */
+  private readonly client: ClientCredentials | undefined;
   private readonly parser: XMLParser;
 
   /**
@@ -283,6 +492,13 @@ export class YukiClient {
    * reuses the same session ID for subsequent calls.
    */
   private readonly sessionCache = new Map<string, string>();
+
+  /**
+   * Sessions opened with an API client (`AuthenticateClient`): per API key, like `sessionCache`,
+   * and within a key per Client-ID. They are kept apart from the ordinary sessions: only the
+   * Purchase web service uses them, so configuring a client changes nothing for the other services.
+   */
+  private readonly clientSessionCache = new Map<string, Map<string, string>>();
 
   /**
    * API base URL per live session ID. A session is only valid on the host that
@@ -304,20 +520,31 @@ export class YukiClient {
     domainId: string,
     apiKeyMap?: Map<string, AdministrationCredentials>,
     baseUrl: string = YUKI_BASE_URL,
+    client?: ClientCredentials,
   ) {
     this.apiKey = apiKey;
     this.domainId = domainId;
     this.baseUrl = baseUrl;
+    this.client = client;
     this.apiKeyMap = apiKeyMap ?? new Map();
     this.parser = new XMLParser({
       ignoreAttributes: false,
       attributeNamePrefix: '@_',
       // Strip namespace prefixes so we can address tags by their local name
       removeNSPrefix: true,
-      parseAttributeValue: true,
-      parseTagValue: true,
+      // Values are typed by parseYukiValue. The parser's own number parsing stays off: it drops
+      // leading zeros and plus signs and reads 1E5 and 0x1A as numbers.
+      parseAttributeValue: false,
+      parseTagValue: false,
+      // The processors get the path of the element as a string (elementOfPath reads it)
+      jPath: true,
+      tagValueProcessor: (tagName, value) => parseYukiValue(tagName, value),
+      attributeValueProcessor: (attrName, value, path) =>
+        // <CostCategory ID="40300">: this ID is a GL account code, unlike the numeric IDs of folders and types
+        attrName === 'ID' && elementOfPath(path) === 'CostCategory' ? value : parseYukiValue(attrName, value),
       // Force known collection tags to always be arrays
-      isArray: (tagName: string) => ALWAYS_ARRAY_TAGS.has(tagName),
+      // A row is a record: an element without child elements is a value, whatever its name
+      isArray: (tagName: string, _path: unknown, isLeafNode: boolean) => !isLeafNode && ALWAYS_ARRAY_TAGS.has(tagName),
     });
   }
 
@@ -327,25 +554,14 @@ export class YukiClient {
    * When `adminId` is provided and exists in the API key map, the corresponding
    * per-administration API key — and its API host — is used for authentication.
    * Otherwise falls back to the default `YUKI_API_KEY` on the server-wide host.
+   * This session never carries the API client: see `getClientSessionID` for that.
    *
    * Session IDs are cached per API key for the lifetime of this process.
    * On session expiry (SOAP fault) callers should catch the error, reset
    * the cache via invalidateSession(), and retry.
    */
   async getSessionID(adminId?: string): Promise<string> {
-    // Resolve which credentials to use for this administration
-    const entry = adminId ? this.apiKeyMap.get(adminId) : undefined;
-    const apiKey = entry?.apiKey ?? this.apiKey;
-    const baseUrl = entry?.baseUrl ?? this.baseUrl;
-
-    if (!apiKey) {
-      throw new Error(
-        adminId
-          ? `No API key found for administration ${adminId}. ` +
-            'Run a full sync from the dashboard or set YUKI_API_KEY.'
-          : 'No API key configured. Set YUKI_API_KEY or run a full sync from the dashboard.',
-      );
-    }
+    const { apiKey, baseUrl } = this.resolveCredentials(adminId);
 
     // Return cached session if available
     const cached = this.sessionCache.get(apiKey);
@@ -370,10 +586,72 @@ export class YukiClient {
   }
 
   /**
+   * Return a session opened with Yuki's API client on top of the API key, or undefined when no
+   * Client-ID and Secret are configured for this administration.
+   *
+   * Yuki's Purchase web service needs such a session, so this is the one to use for Purchase.asmx.
+   * Every other service keeps using `getSessionID`. A caller that gets undefined can fall back to
+   * the ordinary session and let Yuki decide.
+   *
+   * The client comes from the administration's keys-file entry (`clientId` / `clientSecret`) and
+   * otherwise from `YUKI_CLIENT_ID` / `YUKI_CLIENT_SECRET`. Cached per API key and client, for the
+   * lifetime of the process, like the ordinary session.
+   */
+  async getClientSessionID(adminId?: string): Promise<string | undefined> {
+    const { apiKey, baseUrl, client } = this.resolveCredentials(adminId);
+    if (!client) return undefined;
+
+    const cached = this.clientSessionCache.get(apiKey)?.get(client.clientId);
+    if (cached) return cached;
+
+    // AuthenticateClient exists on every service; it is called on the one the session is for.
+    // Parameters in the order of the WSDL: clientID, clientSecret, accessKey.
+    const result = await this.callSoap({
+      service: 'Purchase.asmx',
+      method: 'AuthenticateClient',
+      params: { clientID: client.clientId, clientSecret: client.clientSecret, accessKey: apiKey },
+      baseUrl,
+    });
+
+    const sessionID = extractString(result);
+    if (!sessionID) {
+      throw new Error(
+        'AuthenticateClient returned an empty session ID. Check the Client-ID, the Secret and the API key.',
+      );
+    }
+
+    const sessions = this.clientSessionCache.get(apiKey) ?? new Map<string, string>();
+    sessions.set(client.clientId, sessionID);
+    this.clientSessionCache.set(apiKey, sessions);
+    this.sessionHosts.set(sessionID, baseUrl);
+    return sessionID;
+  }
+
+  /**
+   * The API key, the API host and the optional API client to use for an administration: those of
+   * its keys-file entry, else the server-wide ones. Throws when there is no API key at all.
+   */
+  private resolveCredentials(adminId?: string): { apiKey: string; baseUrl: string; client?: ClientCredentials } {
+    const entry = adminId ? this.apiKeyMap.get(adminId) : undefined;
+    const apiKey = entry?.apiKey ?? this.apiKey;
+
+    if (!apiKey) {
+      throw new Error(
+        adminId
+          ? `No API key found for administration ${adminId}. ` +
+              'Run a full sync from the dashboard or set YUKI_API_KEY.'
+          : 'No API key configured. Set YUKI_API_KEY or run a full sync from the dashboard.',
+      );
+    }
+
+    return { apiKey, baseUrl: entry?.baseUrl ?? this.baseUrl, client: entry?.client ?? this.client };
+  }
+
+  /**
    * Clear the cached session(s).
    *
-   * When `adminId` is provided, only the session for that administration's key
-   * is cleared. Without arguments all cached sessions are cleared.
+   * When `adminId` is provided, only the sessions for that administration's key
+   * are cleared. Without arguments all cached sessions are cleared.
    */
   invalidateSession(adminId?: string): void {
     if (adminId) {
@@ -381,19 +659,22 @@ export class YukiClient {
       if (apiKey) this.evictSession(apiKey);
     } else {
       this.sessionCache.clear();
+      this.clientSessionCache.clear();
       this.sessionHosts.clear();
       this.sessionDomains.clear();
     }
   }
 
-  /** Drop the cached session for an API key together with its host and domain bindings. */
+  /** Drop the cached sessions for an API key together with their host and domain bindings. */
   private evictSession(apiKey: string): void {
-    const sessionID = this.sessionCache.get(apiKey);
-    if (sessionID !== undefined) {
+    const clientSessions = this.clientSessionCache.get(apiKey)?.values() ?? [];
+    for (const sessionID of [this.sessionCache.get(apiKey), ...clientSessions]) {
+      if (sessionID === undefined) continue;
       this.sessionHosts.delete(sessionID);
       this.sessionDomains.delete(sessionID);
     }
     this.sessionCache.delete(apiKey);
+    this.clientSessionCache.delete(apiKey);
   }
 
   /**
@@ -464,10 +745,10 @@ export class YukiClient {
 
   /**
    * Replace the in-memory `apiKeyMap` with `next`, in place. Sessions for
-   * entries whose API key **or host changed**, or that were **removed**, are
-   * evicted from the session cache so the next call re-authenticates against
-   * Yuki with the correct credentials on the correct host. Sessions for
-   * unchanged entries are kept warm.
+   * entries whose API key, host **or API client changed**, or that were
+   * **removed**, are evicted from the session cache so the next call
+   * re-authenticates against Yuki with the correct credentials on the correct
+   * host. Sessions for unchanged entries are kept warm.
    *
    * Designed to be called from the `reload_keys` MCP tool after a fresh
    * `api-keys.json` has been written (e.g. by a `create_api_key` flow in a
@@ -487,9 +768,13 @@ export class YukiClient {
         removed.push(adminId);
         // Evict the cached session for the removed key
         this.evictSession(previous.apiKey);
-      } else if (entry.apiKey !== previous.apiKey || entry.baseUrl !== previous.baseUrl) {
+      } else if (
+        entry.apiKey !== previous.apiKey ||
+        entry.baseUrl !== previous.baseUrl ||
+        !sameClient(entry.client, previous.client)
+      ) {
         updated.push(adminId);
-        // Evict the session bound to the old key or host
+        // Evict the sessions bound to the old key, host or API client
         this.evictSession(previous.apiKey);
       }
     }
@@ -595,10 +880,14 @@ export class YukiClient {
     // Unwrap <{method}Response><{method}Result> automatically
     const responseKey = `${method}Response`;
     const resultKey = `${method}Result`;
-    const methodResponse = body[responseKey] as Record<string, unknown> | undefined;
-
-    if (methodResponse) {
-      return resultKey in methodResponse ? methodResponse[resultKey] : methodResponse;
+    if (responseKey in body) {
+      const methodResponse = body[responseKey];
+      if (typeof methodResponse === 'object' && methodResponse !== null) {
+        const response = methodResponse as Record<string, unknown>;
+        return resultKey in response ? response[resultKey] : response;
+      }
+      // <{method}Response /> without a result element: the method returned nothing
+      return methodResponse ?? '';
     }
 
     return body;

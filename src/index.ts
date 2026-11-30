@@ -2,7 +2,14 @@
 import 'dotenv/config';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { YukiClient, YUKI_BASE_URL, loadApiKeysFile, type AdministrationCredentials } from './yuki-client.js';
+import {
+  YukiClient,
+  YUKI_BASE_URL,
+  loadApiKeysFile,
+  resolveClientCredentials,
+  type AdministrationCredentials,
+  type ClientCredentials,
+} from './yuki-client.js';
 
 // Read tools
 import {
@@ -53,6 +60,9 @@ try {
         (overrides > 0 ? ` (${overrides} with a region/baseUrl override)` : '') +
         '\n',
     );
+    for (const warning of loaded.warnings) {
+      process.stderr.write(`[yuki-mcp] Warning: ${warning}\n`);
+    }
   }
 } catch (err) {
   // Loader errors already name the file, so no path prefix here.
@@ -77,15 +87,31 @@ if (!apiKey && apiKeyMap.size === 0) {
   );
 }
 
+// ── API client for the Purchase web service ───────────────────────────────────
+//
+// Yuki's Purchase web service needs a Client-ID and Secret next to the API key.
+// They are optional here: without them every other tool works as before. A
+// keys-file entry can carry its own pair (see `loadApiKeysFile`).
+
+let clientCredentials: ClientCredentials | undefined;
+
+try {
+  clientCredentials = resolveClientCredentials();
+} catch (err) {
+  // Half a pair is a configuration mistake. The server stays up for the other tools.
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`[yuki-mcp] Warning: ${message} The API client is not used.\n`);
+}
+
 // ── Yuki SOAP client ──────────────────────────────────────────────────────────
 
-const yukiClient = new YukiClient(apiKey, domainId, apiKeyMap);
+const yukiClient = new YukiClient(apiKey, domainId, apiKeyMap, YUKI_BASE_URL, clientCredentials);
 
 // ── MCP server ────────────────────────────────────────────────────────────────
 
 const server = new McpServer({
   name: 'yuki-mcp',
-  version: '1.8.0',
+  version: '2.0.0',
 });
 
 // ── Read tools ────────────────────────────────────────────────────────────────
@@ -122,7 +148,14 @@ const keyInfo =
       ? 'single YUKI_API_KEY'
       : 'no API keys configured';
 
+const entriesWithClient = [...apiKeyMap.values()].filter((entry) => entry.client).length;
+const clientInfo = clientCredentials
+  ? 'server-wide Client-ID set'
+  : entriesWithClient > 0
+    ? `Client-ID set for ${entriesWithClient} keys-file entries`
+    : 'no Client-ID (needed for purchase invoices only)';
+
 process.stderr.write(
   `[yuki-mcp] Server started — 31 tools registered. ` +
-    `Domain ID: ${domainId || '(none)'} — ${keyInfo} — API host: ${YUKI_BASE_URL}\n`,
+    `Domain ID: ${domainId || '(none)'} — ${keyInfo} — API host: ${YUKI_BASE_URL} — ${clientInfo}\n`,
 );

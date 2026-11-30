@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { YukiClient, loadApiKeysFile } from '../yuki-client.js';
+import { rowsOf } from './rows.js';
 
 /**
  * Register tools related to Yuki administrations.
@@ -29,7 +30,8 @@ export function registerAdministrationTools(server: McpServer, client: YukiClien
         'List all Yuki administrations (companies) accessible with the configured API key. ' +
         'Run this first to discover the correct administrationID to pass to other tools. ' +
         'With several API keys in a keys file, pass administrationId to list what the key of that ' +
-        'administration can see.',
+        'administration can see. Returns count and administrations: one entry per administration with its ' +
+        'ID (@_ID), Name, Country, StartDate, DomainID and Active.',
       inputSchema: {
         administrationId: z.string().optional().describe(DISCOVERY_ADMINISTRATION_ID),
       },
@@ -46,7 +48,7 @@ export function registerAdministrationTools(server: McpServer, client: YukiClien
           params: { sessionID },
         });
 
-        const administrations = normalizeAdministrations(result);
+        const administrations = rowsOf(result, 'Administration', 'Administrations');
 
         return {
           content: [
@@ -158,8 +160,8 @@ export function registerReloadKeysTools(server: McpServer, client: YukiClient): 
         'a new key has been generated externally (for example via a `create_api_key` flow) to ' +
         'make it usable for SOAP calls immediately. Sessions for changed/removed entries are ' +
         'invalidated; unchanged entries keep their cached session. Returns a diff of ' +
-        'added/updated/removed IDs. Takes no arguments: the file location is fixed by the ' +
-        'server configuration.',
+        'added/updated/removed IDs, and warnings for entries that were loaded only in part. ' +
+        'Takes no arguments: the file location is fixed by the server configuration.',
     },
     async () => {
       try {
@@ -199,6 +201,7 @@ export function registerReloadKeysTools(server: McpServer, client: YukiClient): 
                   removed: diff.removed,
                   total: diff.total,
                   unchanged: diff.total - diff.added.length - diff.updated.length,
+                  ...(loaded.warnings.length > 0 ? { warnings: loaded.warnings } : {}),
                 },
                 null,
                 2,
@@ -240,24 +243,4 @@ function discoveryKeyOwner(client: YukiClient, administrationId: string | undefi
     );
   }
   return undefined;
-}
-
-/** Normalise the parsed SOAP result into a flat array of administration objects. */
-function normalizeAdministrations(result: unknown): unknown[] {
-  if (!result) return [];
-  if (Array.isArray(result)) return result;
-
-  const rec = result as Record<string, unknown>;
-
-  // The Administrations response wraps items in <Administrations><Administration>
-  const containers = [rec['Administrations'], rec['administrations'], result];
-  for (const c of containers) {
-    if (!c) continue;
-    if (Array.isArray(c)) return c;
-    const inner = (c as Record<string, unknown>)['Administration'];
-    if (Array.isArray(inner)) return inner;
-    if (inner) return [inner];
-  }
-
-  return [result];
 }

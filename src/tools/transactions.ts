@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { YukiClient, XmlValue, escapeXml } from '../yuki-client.js';
+import { outstandingItems, rowsOf } from './rows.js';
 
 /**
  * Register tools for retrieving GL account transactions from Yuki.
@@ -35,7 +36,10 @@ export function registerTransactionTools(server: McpServer, client: YukiClient):
       description:
         'Retrieve all journal entries for a specific GL account code within a date range. ' +
         'Use this for bank transactions (find the bank GL code with get_gl_accounts first). ' +
-        'Returns date, description, debit/credit amounts, and counterpart GL account.',
+        'Returns count and transactions: one entry per booking line with @_ID, Date, Description, Amount, ' +
+        'Project and GLAccountCode, and Contact (the name) and ContactID when the booking has a contact. ' +
+        'No bookings gives count 0 and an empty list. ' +
+        'The code has to be exactly as Yuki has it, leading zeros included.',
       inputSchema: {
         glAccountCode: z
           .string()
@@ -72,7 +76,7 @@ export function registerTransactionTools(server: McpServer, client: YukiClient):
           },
         });
 
-        const transactions = normalizeTransactions(result);
+        const transactions = rowsOf(result, 'GLAccountTransaction', 'GLAccountTransactions');
 
         return {
           content: [
@@ -123,7 +127,8 @@ export function registerTransactionTools(server: McpServer, client: YukiClient):
     {
       description:
         'Check whether an outstanding item (invoice) with a given reference still exists in Yuki ' +
-        'and retrieve its current open amount and status.',
+        'and retrieve its current open amount and status. Returns count and items: the outstanding items ' +
+        'with that reference, in the form of get_sales_invoices. No such item gives count 0 and an empty list.',
       inputSchema: {
         reference: z.string().describe("Invoice reference number as shown in Yuki (e.g. '2024-0042')"),
         administrationId: z
@@ -143,16 +148,19 @@ export function registerTransactionTools(server: McpServer, client: YukiClient):
           method: 'CheckOutstandingItemAdmin',
           params: {
             sessionID,
-            adminID: adminId,
+            administrationID: adminId,
             Reference: reference,
           },
         });
+
+        // <OutstandingItems><Item>, in the form of get_sales_invoices; no such reference gives an empty <OutstandingItems />
+        const items = outstandingItems(result, 'OutstandingItems');
 
         return {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify({ success: true, reference, result }, null, 2),
+              text: JSON.stringify({ success: true, reference, count: items.length, items }, null, 2),
             },
           ],
         };
@@ -341,33 +349,4 @@ function buildJournalXml(args: {
   <JournalType>${x(args.journalType ?? 'GeneralJournal')}</JournalType>
   ${entriesXml}
 </Journal>`;
-}
-
-/** Unwrap the parsed SOAP GL transaction result into a flat array. */
-function normalizeTransactions(result: unknown): unknown[] {
-  if (!result) return [];
-  if (Array.isArray(result)) return result;
-
-  const rec = result as Record<string, unknown>;
-
-  const wrappers = ['Transactions', 'GLTransactions', 'Rows'];
-  const itemTags = ['Transaction', 'GLTransaction', 'Row'];
-
-  for (const wrapper of wrappers) {
-    const c = rec[wrapper];
-    if (!c) continue;
-    if (Array.isArray(c)) return c;
-    const inner = c as Record<string, unknown>;
-    for (const tag of itemTags) {
-      if (Array.isArray(inner[tag])) return inner[tag] as unknown[];
-      if (inner[tag]) return [inner[tag]];
-    }
-  }
-
-  for (const tag of itemTags) {
-    if (Array.isArray(rec[tag])) return rec[tag] as unknown[];
-    if (rec[tag]) return [rec[tag]];
-  }
-
-  return [result];
 }
