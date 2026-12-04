@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-04
+
+### Security
+
+- **`zod` raised from `^3.25.76` to `^4.6.7`**, which resolves
+  [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)
+  (memory use when validating oversized collections), reported in issue #4.
+  `npm audit` reports no advisories for this release.
+
+### Changed
+
+- The tools take the same input as in 2.0.0, with one exception: a whole
+  number outside the safe integer range (beyond ±9007199254740991) is now
+  refused where it was passed on to Yuki.
+- The input schemas that the server lists differ in two details: an object
+  no longer carries `additionalProperties: false`, and a whole number now
+  carries that range as `minimum` and `maximum`. An argument the tool does not
+  know is ignored, as before.
+- The text of a validation error is zod 4's. A wrong type read
+  `Expected string, received number` and now reads
+  `Invalid input: expected string, received number`. A missing argument read
+  `Required` and now reads `Invalid input: expected string, received undefined`.
+
+### Notes
+
+- Checked offline: all 31 tools were given the same 4,814 inputs under zod 3
+  and zod 4. Accepted values and the values the tools receive (defaults,
+  trimmed text) are the same, apart from the 14 out-of-range numbers above.
+  Not repeated: a run against Yuki. The code of the tools did not change.
+
 ## [2.0.0] - 2026-12-04
 
 `upsert_contact` and `process_purchase_invoice` now send the documents that

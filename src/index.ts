@@ -111,7 +111,7 @@ const yukiClient = new YukiClient(apiKey, domainId, apiKeyMap, YUKI_BASE_URL, cl
 
 const server = new McpServer({
   name: 'yuki-mcp',
-  version: '2.0.0',
+  version: '2.0.1',
 });
 
 // ── Read tools ────────────────────────────────────────────────────────────────
