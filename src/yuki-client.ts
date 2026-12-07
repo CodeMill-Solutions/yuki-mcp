@@ -44,6 +44,13 @@ function regionHint(fault: string | null, url: string): string {
   );
 }
 
+class SessionExpiredError extends Error {}
+
+function soapFault(fault: string, url: string): Error {
+  const message = `SOAP Fault: ${fault}${regionHint(fault, url)}`;
+  return /^session has expired\.?$/i.test(fault.trim()) ? new SessionExpiredError(message) : new Error(message);
+}
+
 /**
  * Resolve the server-wide Yuki API base URL.
  *
@@ -585,6 +592,32 @@ export class YukiClient {
     return sessionID;
   }
 
+  /** The two read-only administration lookups can retry once when Yuki rejects their session. */
+  async lookupAdministration(adminId: string | undefined, administrationName?: string): Promise<unknown> {
+    const { apiKey, baseUrl } = this.resolveCredentials(adminId);
+    for (let attempt = 0; ; attempt++) {
+      const sessionID = await this.getSessionID(adminId);
+      try {
+        return await this.callSoap({
+          service: 'Accounting.asmx',
+          method: administrationName === undefined ? 'Administrations' : 'AdministrationID',
+          params: { sessionID, administrationName },
+        });
+      } catch (error) {
+        if (!(error instanceof SessionExpiredError)) throw error;
+        // A late fault for the old session must leave a concurrent replacement alone.
+        if (this.sessionCache.get(apiKey) === sessionID) {
+          this.sessionCache.delete(apiKey);
+          this.sessionHosts.delete(sessionID);
+          this.sessionDomains.delete(sessionID);
+        }
+        // A keys-file reload may have changed which account this lookup would use.
+        const current = this.resolveCredentials(adminId);
+        if (attempt > 0 || current.apiKey !== apiKey || current.baseUrl !== baseUrl) throw error;
+      }
+    }
+  }
+
   /**
    * Return a session opened with Yuki's API client on top of the API key, or undefined when no
    * Client-ID and Secret are configured for this administration.
@@ -857,7 +890,7 @@ export class YukiClient {
       if (axios.isAxiosError(err)) {
         if (err.response?.data) {
           const fault = this.extractSoapFault(err.response.data as string);
-          if (fault) throw new Error(`SOAP Fault: ${fault}${regionHint(fault, url)}`);
+          if (fault) throw soapFault(fault, url);
           throw new Error(`HTTP ${err.response.status} ${err.response.statusText} from ${url}`);
         }
         throw new Error(`Network error calling Yuki API: ${err.message}`);
@@ -874,7 +907,7 @@ export class YukiClient {
 
     if (body['Fault']) {
       const fault = this.extractSoapFault(responseData);
-      throw new Error(`SOAP Fault: ${fault ?? 'Unknown SOAP fault'}${regionHint(fault, url)}`);
+      throw soapFault(fault ?? 'Unknown SOAP fault', url);
     }
 
     // Unwrap <{method}Response><{method}Result> automatically

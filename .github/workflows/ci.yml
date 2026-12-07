@@ -37,6 +37,7 @@ jobs:
 
       # Type-checks and compiles src to dist.
       - run: npm run build
+      - run: node --test test/administration-session.test.mjs
 
       # Starts the built server over stdio and checks that it answers. No call
       # reaches Yuki: the key is a placeholder and no tool is called.

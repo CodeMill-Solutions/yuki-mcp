@@ -38,16 +38,7 @@ export function registerAdministrationTools(server: McpServer, client: YukiClien
     },
     async ({ administrationId }) => {
       try {
-        // Step 1 — Authenticate and obtain (cached) sessionID
-        const sessionID = await client.getSessionID(discoveryKeyOwner(client, administrationId));
-
-        // Step 2 — Fetch administrations for this session
-        const result = await client.callSoap({
-          service: 'Accounting.asmx',
-          method: 'Administrations',
-          params: { sessionID },
-        });
-
+        const result = await client.lookupAdministration(discoveryKeyOwner(client, administrationId));
         const administrations = rowsOf(result, 'Administration', 'Administrations');
 
         return {
@@ -98,13 +89,10 @@ export function registerAdministrationLookupTools(server: McpServer, client: Yuk
     },
     async ({ administrationName, administrationId }) => {
       try {
-        const sessionID = await client.getSessionID(discoveryKeyOwner(client, administrationId));
-
-        const result = await client.callSoap({
-          service: 'Accounting.asmx',
-          method: 'AdministrationID',
-          params: { sessionID, administrationName },
-        });
+        const result = await client.lookupAdministration(
+          discoveryKeyOwner(client, administrationId),
+          administrationName,
+        );
 
         return {
           content: [
