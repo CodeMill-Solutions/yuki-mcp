@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer run for the same pull request or branch replaces the one in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # 20 is the lowest version package.json supports; 24 is what publish.yml builds with.
+        node-version: ['20', '22', '24']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+          package-manager-cache: false
+
+      - run: npm ci
+
+      # Type-checks and compiles src to dist.
+      - run: npm run build
+
+      # Starts the built server over stdio and checks that it answers. No call
+      # reaches Yuki: the key is a placeholder and no tool is called.
+      - name: Start the built server
+        env:
+          YUKI_API_KEY: ci-placeholder
+        run: |
+          request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          answer=$(echo "$request" | node dist/index.js)
+          echo "$answer"
+          echo "$answer" | grep -q '"serverInfo":{"name":"yuki-mcp"'
