@@ -246,6 +246,35 @@ export class XmlValue {
 
 export type SoapParamValue = string | number | boolean | XmlValue | undefined;
 
+/**
+ * Yuki refused the session a call carried: it expired ("Session has expired"), or Yuki no longer
+ * knows it ("Invalid session ID"). The request itself was not carried out.
+ */
+class SessionRejectedError extends Error {}
+
+/** The error for a SOAP fault; a refused session gets its own class so `callSoap` can renew it. */
+function soapFault(fault: string | null, url: string): Error {
+  const message = `SOAP Fault: ${fault ?? 'Unknown SOAP fault'}${regionHint(fault, url)}`;
+  return fault && /^(session has expired|invalid session id)\.?$/i.test(fault.trim())
+    ? new SessionRejectedError(message)
+    : new Error(message);
+}
+
+/** What a session was opened with: enough to open it again when Yuki lets it expire. */
+interface SessionOrigin {
+  apiKey: string;
+  baseUrl: string;
+  /** Set for a session opened with `AuthenticateClient`. */
+  client?: ClientCredentials;
+}
+
+/** The name under which a call carries its session: `sessionID` or, on Sales and Purchase, `sessionId`. */
+function sessionParamOf(params: Record<string, SoapParamValue>): 'sessionID' | 'sessionId' | undefined {
+  if (typeof params['sessionID'] === 'string') return 'sessionID';
+  if (typeof params['sessionId'] === 'string') return 'sessionId';
+  return undefined;
+}
+
 export interface SoapCallOptions {
   /** Filename of the ASMX service, e.g. "Accounting.asmx" */
   service: string;
@@ -318,9 +347,7 @@ export interface LoadedApiKeys {
 
 /** One value in the keys file, before validation. */
 type RawKeyEntry =
-  | string
-  | { apiKey?: unknown; region?: unknown; baseUrl?: unknown; clientId?: unknown; clientSecret?: unknown }
-  | null;
+  string | { apiKey?: unknown; region?: unknown; baseUrl?: unknown; clientId?: unknown; clientSecret?: unknown } | null;
 
 /**
  * Read a Client-ID and Secret that belong together. Both empty means "not configured"; only one of
@@ -501,12 +528,20 @@ export class YukiClient {
   private readonly clientSessionCache = new Map<string, Map<string, string>>();
 
   /**
-   * API base URL per live session ID. A session is only valid on the host that
-   * issued it, so data calls are routed by the session ID they carry. That is
-   * what lets one server instance serve administrations in different regions
-   * without every tool having to pass the administration along.
+   * API key, API base URL and API client per live session ID. A session is only
+   * valid on the host that issued it, so data calls are routed by the session ID
+   * they carry. That is what lets one server instance serve administrations in
+   * different regions without every tool having to pass the administration along.
+   * The key and the client are what `renewSession` opens a new session with.
    */
-  private readonly sessionHosts = new Map<string, string>();
+  private readonly sessionOrigins = new Map<string, SessionOrigin>();
+
+  /**
+   * The session that replaced a session Yuki refused, per refused session ID. A tool that makes
+   * several calls keeps passing the ID it started with; `callSoap` follows this to the live one.
+   * Holds the promise, so calls that find the same session refused share one new session.
+   */
+  private readonly sessionRenewals = new Map<string, Promise<string>>();
 
   /**
    * Yuki domain ID per live session ID, as reported by GetCurrentDomain. The
@@ -556,33 +591,13 @@ export class YukiClient {
    * Otherwise falls back to the default `YUKI_API_KEY` on the server-wide host.
    * This session never carries the API client: see `getClientSessionID` for that.
    *
-   * Session IDs are cached per API key for the lifetime of this process.
-   * On session expiry (SOAP fault) callers should catch the error, reset
-   * the cache via invalidateSession(), and retry.
+   * Session IDs are cached per API key for the lifetime of this process. When Yuki
+   * lets a session expire, `callSoap` opens a new one and repeats the call, so
+   * callers do not handle expiry themselves.
    */
   async getSessionID(adminId?: string): Promise<string> {
     const { apiKey, baseUrl } = this.resolveCredentials(adminId);
-
-    // Return cached session if available
-    const cached = this.sessionCache.get(apiKey);
-    if (cached) return cached;
-
-    // Authenticate has no session yet, so it is the one call that names its host
-    const result = await this.callSoap({
-      service: 'Accounting.asmx',
-      method: 'Authenticate',
-      params: { accessKey: apiKey },
-      baseUrl,
-    });
-
-    const sessionID = extractString(result);
-    if (!sessionID) {
-      throw new Error('Authenticate returned an empty session ID. Check your API key.');
-    }
-
-    this.sessionCache.set(apiKey, sessionID);
-    this.sessionHosts.set(sessionID, baseUrl);
-    return sessionID;
+    return this.sessionCache.get(apiKey) ?? this.openSession({ apiKey, baseUrl });
   }
 
   /**
@@ -601,30 +616,87 @@ export class YukiClient {
     const { apiKey, baseUrl, client } = this.resolveCredentials(adminId);
     if (!client) return undefined;
 
-    const cached = this.clientSessionCache.get(apiKey)?.get(client.clientId);
-    if (cached) return cached;
+    return this.clientSessionCache.get(apiKey)?.get(client.clientId) ?? this.openSession({ apiKey, baseUrl, client });
+  }
 
+  /**
+   * Authenticate with Yuki and cache the session: with the API client when the origin names one
+   * (`AuthenticateClient`), else with the API key alone (`Authenticate`).
+   */
+  private async openSession(origin: SessionOrigin): Promise<string> {
+    const { apiKey, baseUrl, client } = origin;
+
+    // These calls have no session yet, so they are the ones that name their host.
     // AuthenticateClient exists on every service; it is called on the one the session is for.
     // Parameters in the order of the WSDL: clientID, clientSecret, accessKey.
-    const result = await this.callSoap({
-      service: 'Purchase.asmx',
-      method: 'AuthenticateClient',
-      params: { clientID: client.clientId, clientSecret: client.clientSecret, accessKey: apiKey },
-      baseUrl,
-    });
+    const result = await this.sendSoap(
+      client
+        ? {
+            service: 'Purchase.asmx',
+            method: 'AuthenticateClient',
+            params: { clientID: client.clientId, clientSecret: client.clientSecret, accessKey: apiKey },
+            baseUrl,
+          }
+        : { service: 'Accounting.asmx', method: 'Authenticate', params: { accessKey: apiKey }, baseUrl },
+    );
 
     const sessionID = extractString(result);
     if (!sessionID) {
       throw new Error(
-        'AuthenticateClient returned an empty session ID. Check the Client-ID, the Secret and the API key.',
+        client
+          ? 'AuthenticateClient returned an empty session ID. Check the Client-ID, the Secret and the API key.'
+          : 'Authenticate returned an empty session ID. Check your API key.',
       );
     }
 
-    const sessions = this.clientSessionCache.get(apiKey) ?? new Map<string, string>();
-    sessions.set(client.clientId, sessionID);
-    this.clientSessionCache.set(apiKey, sessions);
-    this.sessionHosts.set(sessionID, baseUrl);
+    if (client) {
+      const sessions = this.clientSessionCache.get(apiKey) ?? new Map<string, string>();
+      sessions.set(client.clientId, sessionID);
+      this.clientSessionCache.set(apiKey, sessions);
+    } else {
+      this.sessionCache.set(apiKey, sessionID);
+    }
+    this.sessionOrigins.set(sessionID, origin);
     return sessionID;
+  }
+
+  /**
+   * Open a new session in place of one that Yuki refused, with the key, host and client the
+   * refused one was opened with. Returns undefined when this client did not open that session, or
+   * no longer holds it: after `reload_keys` changed or removed its key, the caller gets the fault.
+   */
+  private renewSession(rejected: string): Promise<string> | undefined {
+    const pending = this.sessionRenewals.get(rejected);
+    if (pending) return pending;
+
+    const origin = this.sessionOrigins.get(rejected);
+    if (!origin) return undefined;
+
+    const { apiKey, client } = origin;
+    const domain = this.sessionDomains.get(rejected);
+    this.sessionOrigins.delete(rejected);
+    this.sessionDomains.delete(rejected);
+    if (client) this.clientSessionCache.get(apiKey)?.delete(client.clientId);
+    else this.sessionCache.delete(apiKey);
+
+    const renewal = this.openSession(origin).then((sessionID) => {
+      // Same API key, so the same Yuki domain: no need to ask again
+      if (domain) this.sessionDomains.set(sessionID, domain);
+      return sessionID;
+    });
+    this.sessionRenewals.set(rejected, renewal);
+    // A failed attempt is not kept: the next call authenticates again through getSessionID
+    renewal.catch(() => this.sessionRenewals.delete(rejected));
+    return renewal;
+  }
+
+  /** The session to send in place of `sessionID`: itself, or the one that replaced it. */
+  private async liveSession(sessionID: string): Promise<string> {
+    let live = sessionID;
+    for (let renewal = this.sessionRenewals.get(live); renewal; renewal = this.sessionRenewals.get(live)) {
+      live = await renewal;
+    }
+    return live;
   }
 
   /**
@@ -660,7 +732,8 @@ export class YukiClient {
     } else {
       this.sessionCache.clear();
       this.clientSessionCache.clear();
-      this.sessionHosts.clear();
+      this.sessionOrigins.clear();
+      this.sessionRenewals.clear();
       this.sessionDomains.clear();
     }
   }
@@ -670,7 +743,7 @@ export class YukiClient {
     const clientSessions = this.clientSessionCache.get(apiKey)?.values() ?? [];
     for (const sessionID of [this.sessionCache.get(apiKey), ...clientSessions]) {
       if (sessionID === undefined) continue;
-      this.sessionHosts.delete(sessionID);
+      this.sessionOrigins.delete(sessionID);
       this.sessionDomains.delete(sessionID);
     }
     this.sessionCache.delete(apiKey);
@@ -714,8 +787,9 @@ export class YukiClient {
    */
   private resolveCallBaseUrl(options: SoapCallOptions): string {
     if (options.baseUrl) return options.baseUrl;
-    const sessionID = options.params['sessionID'] ?? options.params['sessionId'];
-    return (typeof sessionID === 'string' && this.sessionHosts.get(sessionID)) || this.baseUrl;
+    const sessionParam = sessionParamOf(options.params);
+    const sessionID = sessionParam && (options.params[sessionParam] as string);
+    return (sessionID && this.sessionOrigins.get(sessionID)?.baseUrl) || this.baseUrl;
   }
 
   /** The default domain / administration ID from the environment. */
@@ -834,8 +908,34 @@ export class YukiClient {
    * `<{method}Response>` when no Result wrapper is present.
    *
    * Throws a descriptive Error on SOAP faults or HTTP errors.
+   *
+   * When Yuki refuses the session the call carries, because it expired, a new session is opened
+   * with the same API key and the call is made once more. Yuki refuses such a call before it does
+   * anything, so repeating it is safe for the methods that write too. A second refusal is thrown.
    */
   async callSoap(options: SoapCallOptions): Promise<unknown> {
+    const sessionParam = sessionParamOf(options.params);
+    if (!sessionParam) return this.sendSoap(options);
+
+    const withSession = (sessionID: string): SoapCallOptions => ({
+      ...options,
+      params: { ...options.params, [sessionParam]: sessionID },
+    });
+
+    // The caller may still hold a session that an earlier call found refused and replaced
+    const sessionID = await this.liveSession(options.params[sessionParam] as string);
+    try {
+      return await this.sendSoap(withSession(sessionID));
+    } catch (error) {
+      if (!(error instanceof SessionRejectedError)) throw error;
+      const renewal = this.renewSession(sessionID);
+      if (!renewal) throw error;
+      return this.sendSoap(withSession(await renewal));
+    }
+  }
+
+  /** One SOAP request, as `callSoap` describes it, without the renewal of a refused session. */
+  private async sendSoap(options: SoapCallOptions): Promise<unknown> {
     const { service, method, params } = options;
     const url = `${this.resolveCallBaseUrl(options)}${service}`;
     const soapBody = this.buildSoapEnvelope(method, this.serializeParams(params));
@@ -857,7 +957,7 @@ export class YukiClient {
       if (axios.isAxiosError(err)) {
         if (err.response?.data) {
           const fault = this.extractSoapFault(err.response.data as string);
-          if (fault) throw new Error(`SOAP Fault: ${fault}${regionHint(fault, url)}`);
+          if (fault) throw soapFault(fault, url);
           throw new Error(`HTTP ${err.response.status} ${err.response.statusText} from ${url}`);
         }
         throw new Error(`Network error calling Yuki API: ${err.message}`);
@@ -873,8 +973,7 @@ export class YukiClient {
     }
 
     if (body['Fault']) {
-      const fault = this.extractSoapFault(responseData);
-      throw new Error(`SOAP Fault: ${fault ?? 'Unknown SOAP fault'}${regionHint(fault, url)}`);
+      throw soapFault(this.extractSoapFault(responseData), url);
     }
 
     // Unwrap <{method}Response><{method}Result> automatically
@@ -898,8 +997,7 @@ export class YukiClient {
     try {
       const parsed = this.parser.parse(xml) as Record<string, unknown>;
       const body = (parsed?.Envelope as Record<string, unknown> | undefined)?.Body as
-        | Record<string, unknown>
-        | undefined;
+        Record<string, unknown> | undefined;
       const fault = body?.Fault as Record<string, unknown> | undefined;
       if (!fault) return null;
 

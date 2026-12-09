@@ -463,6 +463,9 @@ src/
 
 scripts/
 └── test-agent.ts             # Agent test harness (Claude + MCP client loop)
+
+test/
+└── session-renewal.test.mjs  # npm test: session expiry and renewal against a simulated Yuki
 ```
 
 ### Auth flow
@@ -473,6 +476,8 @@ Yuki uses a two-step authentication pattern:
 2. All subsequent calls include that `sessionID`
 
 `YukiClient.getSessionID(adminId?)` handles this transparently. When called with an `administrationId`, it resolves the matching API key from the loaded keys map. Session IDs are cached per API key for the lifetime of the process — `Authenticate` is only called once per key, not once per tool call.
+
+Yuki lets a session expire after a while. When a call comes back with `Session has expired` or `Invalid session ID`, `YukiClient.callSoap` opens a new session with the same API key (and API client, for a Purchase session) and makes the call once more, so a long-running server keeps working without a restart. Yuki refuses such a call before it does anything, so this is safe for the tools that write as well. A second refusal is reported as the error it is.
 
 The Contact service is the exception to "pass the administration ID": it takes Yuki's domain ID, a different GUID. `search_relations` and `upsert_contact` read it from the session with `GetCurrentDomain`, once per session, unless the caller passes a `domainId`.
 
@@ -490,7 +495,7 @@ Two rules hold for every such document. It carries no XML declaration of its own
 
 ## Rate limits
 
-Yuki enforces **1,000 API requests per day** (upgradeable to 5,000–10,000). Each tool call is 1 request. Session IDs are cached so `Authenticate` is only called once per API key per server process, not once per tool call.
+Yuki enforces **1,000 API requests per day** (upgradeable to 5,000–10,000). Each tool call is 1 request. Session IDs are cached so `Authenticate` is only called once per API key per server process, not once per tool call. A session that expires costs two extra requests: the new `Authenticate` and the repeated call.
 
 Design agent workflows to fetch broad lists once and reference them from the agent's context window rather than re-fetching on every step.
 
