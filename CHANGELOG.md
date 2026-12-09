@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A long-running server kept using a session that Yuki had let expire.**
+  Sessions are cached for the lifetime of the process, and once Yuki answered
+  `SOAP Fault: Session has expired` every tool kept failing with it until the
+  server was restarted or `reload_keys` evicted the session. `YukiClient.callSoap`
+  now opens a new session with the same API key, host and (for a Purchase
+  session) API client, and makes the call once more. This holds for every tool
+  and for code that uses `YukiClient` as a library. `Invalid session ID`, which
+  Yuki answers for a session it no longer knows, is handled the same way when
+  the session is one this client opened. A second refusal is returned to the
+  caller, other faults are returned as before, and a session whose key
+  `reload_keys` changed or removed is not renewed with the old key. Reported
+  by @petermnt in #11, with the first version of the fix and of the tests.
+
+### Added
+
+- **`npm test`**: builds and runs the tests in `test/`, which exercise the
+  session handling against a simulated Yuki. No request leaves the machine. CI
+  runs them on every pull request.
+
 ## [2.0.1] - 2026-12-04
 
 ### Security
