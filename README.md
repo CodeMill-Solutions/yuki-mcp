@@ -271,9 +271,9 @@ Like the API keys, the Client-ID and Secret are server configuration. No tool ta
 | `YUKI_UPLOAD_DIR` | unset | Directory the tool may read from. The requested path is resolved with `realpath` (symlinks followed) and must stay inside the real path of this directory. |
 | `YUKI_UPLOAD_MAX_BYTES` | `26214400` (25 MiB) | Maximum file size, checked before the file is read. |
 
-When `YUKI_UPLOAD_DIR` is unset, the tool keeps the previous behaviour and can read any path the server process can access. Startup then logs a warning on stderr. Existing setups keep working until you set the variable.
+When `YUKI_UPLOAD_DIR` is unset, the tool can still read any path the server process can access, including a PDF whose file name has no `.pdf` extension. Startup then logs a warning on stderr.
 
-The file must be a regular file (not a directory, device, or FIFO), have a `.pdf` extension (case-insensitive), and start with the `%PDF` header. A missing, unreadable, or out-of-directory path is reported as `The requested file could not be read`, without saying whether the path exists.
+In every mode the file must be a regular file (not a directory, device, or FIFO), no larger than `YUKI_UPLOAD_MAX_BYTES`, and start with the `%PDF` header. When `YUKI_UPLOAD_DIR` is set, the name must also have a `.pdf` extension (case-insensitive). A missing, unreadable, or out-of-directory path is reported as `The requested file could not be read`, without saying whether the path exists. UNC paths are rejected before the filesystem is touched.
 
 ```env
 YUKI_UPLOAD_DIR=/var/lib/yuki-mcp/uploads
@@ -347,7 +347,7 @@ Richer read-only views from the `AccountingInfo.asmx` service — not available 
 | Tool | Key parameters | Description |
 |------|----------------|-------------|
 | `upload_document` | `fileName`, `dataBase64`, `folder?`, `amount?` | Upload a PDF to the Yuki archive by passing its content as a base64 string. Use `get_document_folders` first to find the right folder ID. |
-| `upload_document_from_path` | `filePath`, `fileName?`, `folder?`, `amount?` | Upload a PDF from a local file path. Reads and encodes the file internally — preferred over `upload_document` when the file is available on disk. Requires a regular `.pdf` file within `YUKI_UPLOAD_MAX_BYTES`; when `YUKI_UPLOAD_DIR` is set, the resolved path must stay inside that directory. |
+| `upload_document_from_path` | `filePath`, `fileName?`, `folder?`, `amount?` | Upload a PDF from a local file path. Reads and encodes the file internally — preferred over `upload_document` when the file is available on disk. Requires a regular file within `YUKI_UPLOAD_MAX_BYTES`; when `YUKI_UPLOAD_DIR` is set, the name must end in `.pdf` and the resolved path must stay inside that directory. |
 | `get_document_folders` | — | List all archive folders available in the administration. |
 | `list_documents` | `folderId`, `administrationId?` | List documents in a specific archive folder. Returns document IDs, file names, dates, and amounts. |
 | `search_documents` | `searchText`, `administrationId?` | Full-text search across all archived documents (file names, amounts, OCR content). |
@@ -547,7 +547,8 @@ Design agent workflows to fetch broad lists once and reference them from the age
 | `Journal entries do not balance` | Amounts in `process_journal` don't sum to 0 — check debit/credit signs |
 | `HTTP 500 from api.yukiworks.nl` | Usually a wrong XML namespace or malformed `xmlDoc` — check the WSDL at `https://api.yukiworks.nl/ws/{Service}.asmx?wsdl` |
 | `The requested file does not appear to be a PDF` | The file at `filePath` does not start with the `%PDF` magic bytes — check you're pointing at a valid PDF |
-| `The requested file is not a PDF` | `filePath` does not have a `.pdf` extension |
+| `The requested file is not a PDF` | `YUKI_UPLOAD_DIR` is set and `filePath` does not have a `.pdf` extension |
+| `YUKI_UPLOAD_DIR is not a readable directory` | `YUKI_UPLOAD_DIR` is set but does not resolve to a directory |
 | `The requested file could not be read` | `filePath` passed to `upload_document_from_path` is missing, unreadable, or outside `YUKI_UPLOAD_DIR` |
 | `The requested path is not a regular file` | `filePath` names a directory, device, FIFO or other non-file |
 | `The requested file exceeds the maximum upload size` | The file is larger than `YUKI_UPLOAD_MAX_BYTES` (default 25 MiB) |

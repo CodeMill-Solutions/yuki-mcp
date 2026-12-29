@@ -149,8 +149,8 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
         'Upload a PDF from a local file path to the Yuki archive. ' +
         'Reads and encodes the file internally — no need to pass base64 strings. ' +
         'Use this instead of upload_document when the file is available on disk. ' +
-        'The path must name a regular .pdf file within the size limit (YUKI_UPLOAD_MAX_BYTES, default 25 MB). ' +
-        'When YUKI_UPLOAD_DIR is set, the resolved path must stay inside that directory. ' +
+        'The path must name a regular file within the size limit (YUKI_UPLOAD_MAX_BYTES, default 25 MB). ' +
+        'When YUKI_UPLOAD_DIR is set, the path must have a .pdf extension and the resolved path must stay inside that directory. ' +
         'Call get_document_folders first to find the correct folder ID.',
       inputSchema: {
         filePath: z

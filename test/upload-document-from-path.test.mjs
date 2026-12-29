@@ -280,6 +280,46 @@ test('without YUKI_UPLOAD_DIR a PDF outside any upload directory can still be re
   assert.equal(calls.at(-1).method, 'UploadDocumentWithData');
 });
 
+test('without YUKI_UPLOAD_DIR a PDF whose name has no extension can still be read', async (t) => {
+  const { outsideDir } = tempWorkspace(t);
+  withEnv(t, { YUKI_UPLOAD_DIR: undefined, YUKI_UPLOAD_MAX_BYTES: undefined });
+  const filePath = writePdf(outsideDir, 'download-8f3a');
+  const { calls, handlers } = setup(t);
+
+  const { result } = await upload(handlers, filePath);
+
+  assert.equal(result.success, true);
+  assert.equal(calls.at(-1).method, 'UploadDocumentWithData');
+});
+
+test('an invalid YUKI_UPLOAD_DIR returns the same error for missing and existing paths', async (t) => {
+  const { root, outsideDir } = tempWorkspace(t);
+  withEnv(t, { YUKI_UPLOAD_DIR: join(root, 'missing-dir'), YUKI_UPLOAD_MAX_BYTES: undefined });
+  const existing = writePdf(outsideDir, 'secret.pdf');
+  const missing = join(outsideDir, 'no-such.pdf');
+  const { calls, handlers } = setup(t);
+
+  const existingResult = await upload(handlers, existing);
+  const missingResult = await upload(handlers, missing);
+
+  assert.equal(existingResult.result.error, 'YUKI_UPLOAD_DIR is not a readable directory');
+  assert.equal(missingResult.result.error, existingResult.result.error);
+  assert.equal(calls.length, 0);
+});
+
+test('a UNC path is rejected before the filesystem is touched', async (t) => {
+  const { uploadDir } = tempWorkspace(t);
+  withEnv(t, { YUKI_UPLOAD_DIR: uploadDir, YUKI_UPLOAD_MAX_BYTES: undefined });
+  const { calls, handlers } = setup(t);
+
+  for (const filePath of ['\\\\evil\\share\\invoice.pdf', '//evil/share/invoice.pdf']) {
+    const { response, result } = await upload(handlers, filePath);
+    assert.equal(response.isError, true);
+    assert.equal(result.error, UPLOAD_FILE_UNAVAILABLE);
+  }
+  assert.equal(calls.length, 0);
+});
+
 test('startup warns on stderr when YUKI_UPLOAD_DIR is unset', async () => {
   const { spawn } = await import('node:child_process');
   const child = spawn(process.execPath, ['dist/index.js'], {
