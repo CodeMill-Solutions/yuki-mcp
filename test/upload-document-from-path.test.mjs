@@ -307,7 +307,8 @@ test('an invalid YUKI_UPLOAD_DIR returns the same error for missing and existing
   assert.equal(calls.length, 0);
 });
 
-test('a UNC path is rejected before the filesystem is touched', async (t) => {
+test('a UNC path is rejected on Windows before the filesystem is touched', async (t) => {
+  if (process.platform !== 'win32') return;
   const { uploadDir } = tempWorkspace(t);
   withEnv(t, { YUKI_UPLOAD_DIR: uploadDir, YUKI_UPLOAD_MAX_BYTES: undefined });
   const { calls, handlers } = setup(t);
@@ -318,6 +319,20 @@ test('a UNC path is rejected before the filesystem is touched', async (t) => {
     assert.equal(result.error, UPLOAD_FILE_UNAVAILABLE);
   }
   assert.equal(calls.length, 0);
+});
+
+test('a path starting with // is still accepted on POSIX', async (t) => {
+  if (process.platform === 'win32') return;
+  const { outsideDir } = tempWorkspace(t);
+  withEnv(t, { YUKI_UPLOAD_DIR: undefined, YUKI_UPLOAD_MAX_BYTES: undefined });
+  const filePath = writePdf(outsideDir, 'legacy.pdf');
+  const doubled = `/${filePath}`;
+  const { calls, handlers } = setup(t);
+
+  const { result } = await upload(handlers, doubled);
+
+  assert.equal(result.success, true);
+  assert.equal(calls.at(-1).method, 'UploadDocumentWithData');
 });
 
 test('startup warns on stderr when YUKI_UPLOAD_DIR is unset', async () => {

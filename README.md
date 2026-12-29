@@ -273,7 +273,7 @@ Like the API keys, the Client-ID and Secret are server configuration. No tool ta
 
 When `YUKI_UPLOAD_DIR` is unset, the tool can still read any path the server process can access, including a PDF whose file name has no `.pdf` extension. Startup then logs a warning on stderr.
 
-In every mode the file must be a regular file (not a directory, device, or FIFO), no larger than `YUKI_UPLOAD_MAX_BYTES`, and start with the `%PDF` header. When `YUKI_UPLOAD_DIR` is set, the name must also have a `.pdf` extension (case-insensitive). A missing, unreadable, or out-of-directory path is reported as `The requested file could not be read`, without saying whether the path exists. UNC paths are rejected before the filesystem is touched.
+In every mode the file must be a regular file (not a directory, device, or FIFO), no larger than `YUKI_UPLOAD_MAX_BYTES`, and start with the `%PDF` header. When `YUKI_UPLOAD_DIR` is set, the name must also have a `.pdf` extension (case-insensitive). A missing, unreadable, or out-of-directory path is reported as `The requested file could not be read`, without saying whether the path exists. On Windows, UNC paths are rejected before the filesystem is touched.
 
 ```env
 YUKI_UPLOAD_DIR=/var/lib/yuki-mcp/uploads

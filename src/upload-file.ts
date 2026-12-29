@@ -87,6 +87,7 @@ function hasPdfMagic(buffer: Buffer): boolean {
 
 /** Windows UNC and device paths, rejected before any filesystem call. */
 function isUncOrDevicePath(filePath: string): boolean {
+  if (process.platform !== 'win32') return false;
   const normalized = filePath.replace(/\//g, '\\');
   return normalized.startsWith('\\\\');
 }
