@@ -1,8 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { readFileSync, existsSync } from 'fs';
 import { basename } from 'path';
 import { YukiClient } from '../yuki-client.js';
+import { readPdfUpload } from '../upload-file.js';
 import { rowsOf } from './rows.js';
 import { openScopedSession, sessionScope } from './session-scope.js';
 
@@ -149,6 +149,8 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
         'Upload a PDF from a local file path to the Yuki archive. ' +
         'Reads and encodes the file internally — no need to pass base64 strings. ' +
         'Use this instead of upload_document when the file is available on disk. ' +
+        'The path must name a regular .pdf file within the size limit (YUKI_UPLOAD_MAX_BYTES, default 25 MB). ' +
+        'When YUKI_UPLOAD_DIR is set, the resolved path must stay inside that directory. ' +
         'Call get_document_folders first to find the correct folder ID.',
       inputSchema: {
         filePath: z
@@ -197,30 +199,8 @@ export function registerDocumentTools(server: McpServer, client: YukiClient): vo
           throw new Error('administrationId is required (or set YUKI_DOMAIN_ID env var)');
         }
 
-        // Validate file existence before making any API calls
-        if (!existsSync(filePath)) {
-          throw new Error(`File not found: ${filePath}`);
-        }
-
-        let fileBuffer: Buffer;
-        try {
-          fileBuffer = readFileSync(filePath);
-        } catch (readErr) {
-          throw new Error(
-            `Cannot read file at ${filePath}: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
-          );
-        }
-
-        // Check for PDF magic bytes (%PDF)
-        if (
-          fileBuffer.length < 4 ||
-          fileBuffer[0] !== 0x25 || // %
-          fileBuffer[1] !== 0x50 || // P
-          fileBuffer[2] !== 0x44 || // D
-          fileBuffer[3] !== 0x46 // F
-        ) {
-          throw new Error(`File does not appear to be a PDF (missing %PDF header): ${filePath}`);
-        }
+        // Validate and read the file before making any API calls
+        const fileBuffer = readPdfUpload(filePath);
 
         const resolvedFileName = fileName ?? basename(filePath);
         const dataBase64 = fileBuffer.toString('base64');

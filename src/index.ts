@@ -10,6 +10,7 @@ import {
   type AdministrationCredentials,
   type ClientCredentials,
 } from './yuki-client.js';
+import { uploadStartupWarnings } from './upload-file.js';
 
 // Read tools
 import {
@@ -101,6 +102,16 @@ try {
   // Half a pair is a configuration mistake. The server stays up for the other tools.
   const message = err instanceof Error ? err.message : String(err);
   process.stderr.write(`[yuki-mcp] Warning: ${message} The API client is not used.\n`);
+}
+
+// ── Upload path restriction ───────────────────────────────────────────────────
+//
+// upload_document_from_path reads a local file. YUKI_UPLOAD_DIR, when set,
+// confines that read to one directory. Unset keeps the previous unrestricted
+// behaviour and is reported here so an operator can tighten it.
+
+for (const warning of uploadStartupWarnings()) {
+  process.stderr.write(`${warning}\n`);
 }
 
 // ── Yuki SOAP client ──────────────────────────────────────────────────────────
