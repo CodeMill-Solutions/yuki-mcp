@@ -38,7 +38,7 @@ jobs:
       # Type-checks and compiles src to dist.
       - run: npm run build
 
-      # Session handling against a simulated Yuki. No call reaches Yuki.
+      # Session handling and local PDF upload checks against a simulated Yuki. No call reaches Yuki.
       - run: node --test test/*.test.mjs
 
       # Starts the built server over stdio and checks that it answers. No call

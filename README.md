@@ -84,6 +84,8 @@ Edit `.env`:
 YUKI_API_KEY=your-api-key-here
 YUKI_DOMAIN_ID=your-administration-guid-here  # optional at startup
 YUKI_REGION=nl                                # nl (default) or be
+# YUKI_UPLOAD_DIR=/absolute/path/to/upload-pdfs
+# YUKI_UPLOAD_MAX_BYTES=26214400
 ```
 
 `YUKI_DOMAIN_ID` can be left empty — the server starts without it. Call `get_administrations` to discover the correct GUID, then pass it via the `administrationId` parameter on individual tools.
@@ -260,6 +262,26 @@ Like the API keys, the Client-ID and Secret are server configuration. No tool ta
 
 ---
 
+## Local PDF uploads
+
+`upload_document_from_path` reads a PDF from disk and sends it to the Yuki archive. Restrict that read with:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `YUKI_UPLOAD_DIR` | unset | Directory the tool may read from. The requested path is resolved with `realpath` (symlinks followed) and must stay inside the real path of this directory. |
+| `YUKI_UPLOAD_MAX_BYTES` | `26214400` (25 MiB) | Maximum file size, checked before the file is read. |
+
+When `YUKI_UPLOAD_DIR` is unset, the tool can still read any path the server process can access, including a PDF whose file name has no `.pdf` extension. Startup then logs a warning on stderr.
+
+In every mode the file must be a regular file (not a directory, device, or FIFO), no larger than `YUKI_UPLOAD_MAX_BYTES`, and start with the `%PDF` header. When `YUKI_UPLOAD_DIR` is set, the name must also have a `.pdf` extension (case-insensitive). A missing, unreadable, or out-of-directory path is reported as `The requested file could not be read`, without saying whether the path exists. On Windows, UNC paths are rejected before the filesystem is touched.
+
+```env
+YUKI_UPLOAD_DIR=/var/lib/yuki-mcp/uploads
+YUKI_UPLOAD_MAX_BYTES=26214400
+```
+
+---
+
 ## Available tools (31)
 
 ### Administrations
@@ -325,7 +347,7 @@ Richer read-only views from the `AccountingInfo.asmx` service — not available 
 | Tool | Key parameters | Description |
 |------|----------------|-------------|
 | `upload_document` | `fileName`, `dataBase64`, `folder?`, `amount?` | Upload a PDF to the Yuki archive by passing its content as a base64 string. Use `get_document_folders` first to find the right folder ID. |
-| `upload_document_from_path` | `filePath`, `fileName?`, `folder?`, `amount?` | Upload a PDF from a local file path. Reads and encodes the file internally — preferred over `upload_document` when the file is available on disk. Validates that the file exists and is a valid PDF before uploading. |
+| `upload_document_from_path` | `filePath`, `fileName?`, `folder?`, `amount?` | Upload a PDF from a local file path. Reads and encodes the file internally — preferred over `upload_document` when the file is available on disk. Requires a regular file within `YUKI_UPLOAD_MAX_BYTES`; when `YUKI_UPLOAD_DIR` is set, the name must end in `.pdf` and the resolved path must stay inside that directory. |
 | `get_document_folders` | — | List all archive folders available in the administration. |
 | `list_documents` | `folderId`, `administrationId?` | List documents in a specific archive folder. Returns document IDs, file names, dates, and amounts. |
 | `search_documents` | `searchText`, `administrationId?` | Full-text search across all archived documents (file names, amounts, OCR content). |
@@ -441,9 +463,10 @@ Available scenarios: `get-administrations`, `search-relations`, `outstanding-inv
 
 ```
 src/
-├── index.ts                  # Entry point — loads env + keys file, registers tools, starts stdio transport
+├── index.ts                  # Entry point — loads env + keys file, warns if uploads are unrestricted, registers tools, starts stdio transport
 ├── yuki-client.ts            # SOAP client: per-key session cache, envelope builder, axios HTTP, fast-xml-parser,
 │                             # typing of the values Yuki returns
+├── upload-file.ts            # path, size and PDF checks for upload_document_from_path
 └── tools/
     ├── administrations.ts    # get_administrations, get_administration_id
     ├── relations.ts          # search_relations, upsert_contact
@@ -465,7 +488,8 @@ scripts/
 └── test-agent.ts             # Agent test harness (Claude + MCP client loop)
 
 test/
-└── session-renewal.test.mjs  # npm test: session expiry and renewal against a simulated Yuki
+├── session-renewal.test.mjs  # npm test: session expiry and renewal against a simulated Yuki
+└── upload-document-from-path.test.mjs  # path restriction, size, type and PDF checks for local uploads
 ```
 
 ### Auth flow
@@ -522,8 +546,12 @@ Design agent workflows to fetch broad lists once and reference them from the age
 | `SOAP Fault: TRMContacts are not found …` | The `contactId` passed to `upsert_contact` does not exist in the domain. Nothing was saved. Look the ID up with `search_relations` (it is the `@_ID` of a contact), or leave `contactId` out to match on code or name |
 | `Journal entries do not balance` | Amounts in `process_journal` don't sum to 0 — check debit/credit signs |
 | `HTTP 500 from api.yukiworks.nl` | Usually a wrong XML namespace or malformed `xmlDoc` — check the WSDL at `https://api.yukiworks.nl/ws/{Service}.asmx?wsdl` |
-| `File does not appear to be a PDF` | The file at `filePath` does not start with the `%PDF` magic bytes — check you're pointing at a valid PDF |
-| `File not found` | `filePath` passed to `upload_document_from_path` does not exist or is inaccessible |
+| `The requested file does not appear to be a PDF` | The file at `filePath` does not start with the `%PDF` magic bytes — check you're pointing at a valid PDF |
+| `The requested file is not a PDF` | `YUKI_UPLOAD_DIR` is set and `filePath` does not have a `.pdf` extension |
+| `YUKI_UPLOAD_DIR is not a readable directory` | `YUKI_UPLOAD_DIR` is set but does not resolve to a directory |
+| `The requested file could not be read` | `filePath` passed to `upload_document_from_path` is missing, unreadable, or outside `YUKI_UPLOAD_DIR` |
+| `The requested path is not a regular file` | `filePath` names a directory, device, FIFO or other non-file |
+| `The requested file exceeds the maximum upload size` | The file is larger than `YUKI_UPLOAD_MAX_BYTES` (default 25 MiB) |
 | `Network error` | No connectivity to `api.yukiworks.nl` — requests time out after 30 seconds |
 
 ---

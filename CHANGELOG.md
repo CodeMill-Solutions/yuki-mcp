@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **`upload_document_from_path` no longer reads an arbitrary path without checks.**
+  Set `YUKI_UPLOAD_DIR` to confine uploads to one directory: the requested path
+  is resolved with `realpath` (symlinks followed) and must stay inside the real
+  path of that directory, and the name must end in `.pdf`. In every mode the
+  file must be a regular file no larger than `YUKI_UPLOAD_MAX_BYTES` (default
+  25 MiB) and must start with `%PDF`. Missing, unreadable and out-of-directory
+  paths share one error that does not say whether the path exists. When
+  `YUKI_UPLOAD_DIR` is unset, any readable path is still accepted, including a
+  PDF whose file name has no `.pdf` extension, and startup logs a warning on
+  stderr.
+
 ## [2.0.2] - 2026-12-09
 
 ### Fixed
